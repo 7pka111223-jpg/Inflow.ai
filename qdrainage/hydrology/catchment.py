@@ -15,9 +15,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from .errors import InsufficientDataError, InvalidParameterError
 from .tc import TcMethod, TR55FlowPath
+from .units import m2_to_ha, m2_to_km2
 
 __all__ = ["Point2D", "Catchment"]
+
+# Curve-number bounds, mirrored from
+# :data:`qdrainage.hydrology.losses.CN_MIN` / :data:`~.CN_MAX`. Duplicated
+# rather than imported so this module's dependency stays exactly what the
+# README's module map documents (``catchment.py`` depends on ``tc``, not
+# ``losses``); the two pairs must be kept numerically in sync by hand.
+_CN_MIN = 30.0
+_CN_MAX = 100.0
 
 
 @dataclass(frozen=True)
@@ -127,12 +137,12 @@ class Catchment:
     @property
     def area_ha(self) -> float:
         """Catchment area in hectares (the Rational method's area unit)."""
-        raise NotImplementedError
+        return m2_to_ha(self.area_m2)
 
     @property
     def area_km2(self) -> float:
         """Catchment area in square kilometres (the SCS peak formula's area unit)."""
-        raise NotImplementedError
+        return m2_to_km2(self.area_m2)
 
     def require(self, *field_names: str) -> None:
         """Assert that the named fields are populated.
@@ -145,7 +155,11 @@ class Catchment:
             InsufficientDataError: Naming this catchment and the first missing
                 field, so the message reads e.g. "catchment C-03: cn not set".
         """
-        raise NotImplementedError
+        for field_name in field_names:
+            if getattr(self, field_name, None) is None:
+                raise InsufficientDataError(
+                    "catchment {0}: {1} not set".format(self.id, field_name)
+                )
 
     def validate(self) -> None:
         """Check every populated field against its physical range.
@@ -157,4 +171,46 @@ class Catchment:
         Raises:
             InvalidParameterError: On the first field that fails.
         """
-        raise NotImplementedError
+        if self.area_m2 <= 0:
+            raise InvalidParameterError(
+                "Catchment.validate: catchment {0}: area_m2 must be "
+                "positive, got {1!r}".format(self.id, self.area_m2)
+            )
+        if self.runoff_coefficient is not None and not (
+            0.0 <= self.runoff_coefficient <= 1.0
+        ):
+            raise InvalidParameterError(
+                "Catchment.validate: catchment {0}: runoff_coefficient must "
+                "be between 0 and 1, got {1!r}".format(
+                    self.id, self.runoff_coefficient
+                )
+            )
+        if self.cn is not None and not (_CN_MIN <= self.cn <= _CN_MAX):
+            raise InvalidParameterError(
+                "Catchment.validate: catchment {0}: cn must be between "
+                "{1!r} and {2!r}, got {3!r}".format(
+                    self.id, _CN_MIN, _CN_MAX, self.cn
+                )
+            )
+        if self.mean_slope is not None and self.mean_slope <= 0:
+            raise InvalidParameterError(
+                "Catchment.validate: catchment {0}: mean_slope must be "
+                "positive, got {1!r}".format(self.id, self.mean_slope)
+            )
+        if self.path_slope is not None and self.path_slope <= 0:
+            raise InvalidParameterError(
+                "Catchment.validate: catchment {0}: path_slope must be "
+                "positive, got {1!r}".format(self.id, self.path_slope)
+            )
+        if self.longest_flow_path_m is not None and self.longest_flow_path_m <= 0:
+            raise InvalidParameterError(
+                "Catchment.validate: catchment {0}: longest_flow_path_m "
+                "must be positive, got {1!r}".format(
+                    self.id, self.longest_flow_path_m
+                )
+            )
+        if self.tc_minutes is not None and self.tc_minutes <= 0:
+            raise InvalidParameterError(
+                "Catchment.validate: catchment {0}: tc_minutes must be "
+                "positive, got {1!r}".format(self.id, self.tc_minutes)
+            )

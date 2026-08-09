@@ -19,15 +19,27 @@ Imports: :mod:`errors`, :mod:`catchment`, :mod:`hydrographs`, :mod:`idf`,
 
 from __future__ import annotations
 
+import datetime
+import uuid
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .catchment import Catchment
+from .errors import DataFormatError, InvalidParameterError, RunCancelledError
 from .hydrographs import Hydrograph, HydrographBasis
 from .idf import IDFCurve
-from .losses import AMCCondition, IaFormulation
-from .scenario import DesignEvent, HydrographMethod, Scenario
-from .tc import TcMethod
+from .losses import AMCCondition, IaFormulation, incremental_excess
+from .rational import modified_rational_hydrograph, rational_peak_flow
+from .scenario import (
+    FINGERPRINT_FIELDS,
+    DesignEvent,
+    HydrographMethod,
+    Scenario,
+    build_storm_profile,
+    total_rainfall_depth_mm,
+)
+from .scs import scs_hydrograph, select_timestep_min
+from .tc import TcMethod, time_of_concentration
 
 __all__ = [
     "HydrographRow",
@@ -254,7 +266,10 @@ class RunResult:
         Raises:
             KeyError: If the run holds no such combination.
         """
-        raise NotImplementedError
+        for result in self.catchment_results:
+            if result.catchment_id == catchment_id and result.return_period_yr == return_period_yr:
+                return result
+        raise KeyError((catchment_id, return_period_yr))
 
     def hydrograph(self, catchment_id: str, return_period_yr: float) -> Hydrograph:
         """Rebuild one hydrograph from the long-format rows.
@@ -270,7 +285,23 @@ class RunResult:
         Raises:
             KeyError: If the run holds no rows for that combination.
         """
-        raise NotImplementedError
+        rows = [
+            row
+            for row in self.hydrograph_rows
+            if row.catchment_id == catchment_id and row.return_period_yr == return_period_yr
+        ]
+        if not rows:
+            raise KeyError((catchment_id, return_period_yr))
+
+        basis = HydrographBasis.CONVOLVED
+        try:
+            scalar_result = self.result_for(catchment_id, return_period_yr)
+            if scalar_result.hydrograph_basis is not None:
+                basis = scalar_result.hydrograph_basis
+        except KeyError:
+            pass
+
+        return rows_to_hydrograph(rows, basis=basis)
 
     def peak_flows_cumecs(self) -> Mapping[Tuple[str, float], float]:
         """Every peak in the run.
@@ -279,7 +310,10 @@ class RunResult:
             A mapping of ``(catchment_id, return_period_yr)`` to peak discharge
             in cubic metres per second.
         """
-        raise NotImplementedError
+        return {
+            (result.catchment_id, result.return_period_yr): result.peak_cumecs
+            for result in self.catchment_results
+        }
 
     def total_peak_cumecs(self, return_period_yr: float) -> float:
         """Sum of catchment peaks for one return period.
@@ -295,7 +329,11 @@ class RunResult:
         Returns:
             Sum of peak discharges in cubic metres per second.
         """
-        raise NotImplementedError
+        return sum(
+            result.peak_cumecs
+            for result in self.catchment_results
+            if result.return_period_yr == return_period_yr
+        )
 
 
 @dataclass(frozen=True)
@@ -332,7 +370,9 @@ def new_run_id() -> str:
         A short, unique, sortable string (UTC timestamp plus a random suffix).
         Runs are never overwritten, so this must not collide.
     """
-    raise NotImplementedError
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    suffix = uuid.uuid4().hex[:8]
+    return "run-{0}-{1}".format(timestamp, suffix)
 
 
 def run_scenario(
@@ -375,7 +415,62 @@ def run_scenario(
         RunCancelledError: If ``is_cancelled`` returned ``True`` -- a cancelled
             run never returns partial results.
     """
-    raise NotImplementedError
+    resolved_run_id = run_id if run_id is not None else new_run_id()
+
+    catchment_results: List[CatchmentEventResult] = []
+    hydrograph_rows: List[HydrographRow] = []
+
+    total_cells = max(len(catchments) * len(events), 1)
+    completed_cells = 0
+
+    for catchment in catchments:
+        if is_cancelled is not None and is_cancelled():
+            raise RunCancelledError(
+                "run_scenario: cancelled before catchment {0!r} was "
+                "computed".format(catchment.id)
+            )
+
+        for event in events:
+            result, hydrograph = compute_catchment_event(
+                catchment, scenario, idf, event, resolved_run_id
+            )
+            catchment_results.append(result)
+            if store_hydrographs and hydrograph is not None:
+                hydrograph_rows.extend(
+                    hydrograph_to_rows(
+                        hydrograph, resolved_run_id, catchment.id, event.return_period_yr
+                    )
+                )
+
+            completed_cells += 1
+            if progress is not None:
+                progress(
+                    completed_cells / total_cells,
+                    "computed catchment {0!r} @ {1!r} yr".format(
+                        catchment.id, event.return_period_yr
+                    ),
+                )
+
+    return_periods_yr = tuple(
+        sorted({event.return_period_yr for event in events})
+    )
+    catchment_ids = tuple(catchment.id for catchment in catchments)
+
+    return RunResult(
+        run_id=resolved_run_id,
+        scenario=scenario,
+        scenario_fingerprint=scenario.fingerprint(),
+        created_at_utc=datetime.datetime.now(datetime.timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z"),
+        return_periods_yr=return_periods_yr,
+        catchment_ids=catchment_ids,
+        events=tuple(events),
+        idf_name=idf.name,
+        catchment_results=tuple(catchment_results),
+        hydrograph_rows=tuple(hydrograph_rows),
+        warnings=(),
+    )
 
 
 def compute_catchment_event(
@@ -404,7 +499,166 @@ def compute_catchment_event(
         :attr:`~qdrainage.hydrology.scenario.HydrographMethod.RATIONAL`, which
         produces a peak only.
     """
-    raise NotImplementedError
+    catchment_name = catchment.name
+    area_m2 = catchment.area_m2
+
+    if scenario.method in (HydrographMethod.RATIONAL, HydrographMethod.MODIFIED_RATIONAL):
+        # The Rational peak is defined at the storm duration equal to Tc (the
+        # method's steady-state assumption -- see rational.py's module
+        # docstring). The Modified Rational trapezoid instead needs an actual
+        # storm duration D >= Tc to build its plateau; v1 deliberately does
+        # not sweep a range of critical durations to find the worst case
+        # (README: "v1 computes the durations the user asks for"), so that D
+        # is exactly the design event's own duration_min.
+        duration_override = (
+            None
+            if scenario.method == HydrographMethod.RATIONAL
+            else event.duration_min
+        )
+        rational_result = rational_peak_flow(
+            catchment, idf, event, scenario, duration_min=duration_override
+        )
+        tc_result = rational_result.tc_result
+        tc_by_method = tc_result.by_method if tc_result is not None else {}
+
+        hydrograph: Optional[Hydrograph] = None
+        runoff_volume_m3: Optional[float] = None
+        time_to_peak_s: Optional[float] = None
+        hydrograph_basis: Optional[HydrographBasis] = None
+        hydrograph_is_approximate = False
+        timestep_s: Optional[float] = None
+
+        if scenario.method == HydrographMethod.MODIFIED_RATIONAL:
+            hydrograph = modified_rational_hydrograph(
+                rational_result.peak_cumecs,
+                rational_result.tc_minutes,
+                duration_min=event.duration_min,
+                catchment_id=catchment.id,
+                return_period_yr=event.return_period_yr,
+            )
+            runoff_volume_m3 = hydrograph.volume_m3
+            time_to_peak_s = hydrograph.time_to_peak_s
+            hydrograph_basis = hydrograph.basis
+            hydrograph_is_approximate = hydrograph.is_approximate
+            timestep_s = hydrograph.timestep_s
+
+        result = CatchmentEventResult(
+            run_id=run_id,
+            catchment_id=catchment.id,
+            catchment_name=catchment_name,
+            return_period_yr=event.return_period_yr,
+            duration_min=rational_result.duration_min,
+            method=scenario.method,
+            area_m2=area_m2,
+            peak_cumecs=rational_result.peak_cumecs,
+            tc_minutes=rational_result.tc_minutes,
+            tc_method=scenario.tc_method,
+            tc_raw_minutes=(
+                tc_result.raw_tc_minutes
+                if tc_result is not None
+                else rational_result.tc_minutes
+            ),
+            tc_floored=rational_result.tc_floored,
+            tc_by_method=tc_by_method,
+            rainfall_depth_mm=rational_result.intensity_mm_per_hr
+            * rational_result.duration_min
+            / 60.0,
+            intensity_mm_per_hr=rational_result.intensity_mm_per_hr,
+            climate_uplift=rational_result.climate_uplift,
+            idf_name=idf.name,
+            runoff_coefficient=rational_result.runoff_coefficient,
+            runoff_volume_m3=runoff_volume_m3,
+            time_to_peak_s=time_to_peak_s,
+            timestep_s=timestep_s,
+            hydrograph_basis=hydrograph_basis,
+            hydrograph_is_approximate=hydrograph_is_approximate,
+            warnings=rational_result.warnings,
+        )
+        return result, hydrograph
+
+    if scenario.method == HydrographMethod.SCS_UNIT_HYDROGRAPH:
+        catchment.require("cn")
+
+        tc_result = time_of_concentration(
+            method=scenario.tc_method,
+            longest_flow_path_m=catchment.longest_flow_path_m,
+            path_slope=catchment.path_slope,
+            cn=catchment.cn,
+            tr55_flow_path=catchment.tr55_flow_path,
+            user_tc_minutes=catchment.tc_minutes,
+            min_tc_minutes=scenario.min_tc_minutes,
+        )
+        tc_minutes = tc_result.tc_minutes
+
+        timestep_min, timestep_overridden = select_timestep_min(
+            tc_minutes, scenario.timestep_fraction, scenario.timestep_min
+        )
+
+        storm_profile = build_storm_profile(scenario, event, idf, timestep_min)
+        total_depth_mm = total_rainfall_depth_mm(event, idf)
+        cumulative_depths_mm = storm_profile.cumulative_depths_mm(total_depth_mm)
+
+        excess = incremental_excess(
+            cumulative_depths_mm,
+            timestep_min,
+            catchment.cn,
+            scenario.ia_formulation,
+            scenario.amc,
+            scenario.apply_amc_conversion,
+        )
+
+        hydrograph = scs_hydrograph(
+            area_m2,
+            tc_minutes,
+            excess,
+            scenario.peak_rate_factor,
+            catchment_id=catchment.id,
+            return_period_yr=event.return_period_yr,
+        )
+
+        loss = excess.loss
+        warnings = tuple(loss.warnings) + tuple(tc_result.notes)
+
+        result = CatchmentEventResult(
+            run_id=run_id,
+            catchment_id=catchment.id,
+            catchment_name=catchment_name,
+            return_period_yr=event.return_period_yr,
+            duration_min=event.duration_min,
+            method=scenario.method,
+            area_m2=area_m2,
+            peak_cumecs=hydrograph.peak_cumecs,
+            tc_minutes=tc_minutes,
+            tc_method=scenario.tc_method,
+            tc_raw_minutes=tc_result.raw_tc_minutes,
+            tc_floored=tc_result.floored,
+            tc_by_method=tc_result.by_method,
+            rainfall_depth_mm=total_depth_mm,
+            intensity_mm_per_hr=None,
+            climate_uplift=event.climate_uplift,
+            idf_name=idf.name,
+            runoff_coefficient=None,
+            curve_number_input=loss.cn_input,
+            curve_number_used=loss.cn_used,
+            ia_formulation=loss.ia_formulation,
+            amc=loss.amc,
+            amc_conversion_applied=loss.amc_conversion_applied,
+            runoff_depth_mm=loss.runoff_depth_mm,
+            runoff_volume_m3=hydrograph.volume_m3,
+            time_to_peak_s=hydrograph.time_to_peak_s,
+            timestep_s=timestep_min * 60.0,
+            peak_rate_factor=scenario.peak_rate_factor,
+            hydrograph_basis=hydrograph.basis,
+            hydrograph_is_approximate=hydrograph.is_approximate,
+            warnings=warnings,
+        )
+        return result, hydrograph
+
+    raise InvalidParameterError(
+        "compute_catchment_event: unrecognised HydrographMethod {0!r}".format(
+            scenario.method
+        )
+    )
 
 
 def hydrograph_to_rows(
@@ -424,7 +678,16 @@ def hydrograph_to_rows(
     Returns:
         One :class:`HydrographRow` per ordinate, ``t_seconds`` ascending.
     """
-    raise NotImplementedError
+    return tuple(
+        HydrographRow(
+            run_id=run_id,
+            catchment_id=catchment_id,
+            return_period_yr=return_period_yr,
+            t_seconds=t_seconds,
+            q_cumecs=q_cumecs,
+        )
+        for t_seconds, q_cumecs in hydrograph.as_pairs()
+    )
 
 
 def rows_to_hydrograph(
@@ -445,7 +708,61 @@ def rows_to_hydrograph(
         DataFormatError: If the rows are not on a uniform timestep, are empty,
             or mix catchments or return periods.
     """
-    raise NotImplementedError
+    if not rows:
+        raise DataFormatError("rows_to_hydrograph: rows must not be empty")
+
+    catchment_ids = {row.catchment_id for row in rows}
+    if len(catchment_ids) != 1:
+        raise DataFormatError(
+            "rows_to_hydrograph: rows mix more than one catchment_id: "
+            "{0}".format(sorted(catchment_ids))
+        )
+    return_periods = {row.return_period_yr for row in rows}
+    if len(return_periods) != 1:
+        raise DataFormatError(
+            "rows_to_hydrograph: rows mix more than one return_period_yr: "
+            "{0}".format(sorted(return_periods))
+        )
+    run_ids = {row.run_id for row in rows}
+    if len(run_ids) != 1:
+        raise DataFormatError(
+            "rows_to_hydrograph: rows mix more than one run_id: "
+            "{0}".format(sorted(run_ids))
+        )
+
+    sorted_rows = sorted(rows, key=lambda row: row.t_seconds)
+
+    if len(sorted_rows) < 2:
+        raise DataFormatError(
+            "rows_to_hydrograph: need at least two rows to infer a "
+            "uniform timestep, got {0}".format(len(sorted_rows))
+        )
+
+    times = [row.t_seconds for row in sorted_rows]
+    timestep_s = times[1] - times[0]
+    if timestep_s <= 0:
+        raise DataFormatError(
+            "rows_to_hydrograph: rows must have strictly increasing, "
+            "distinct t_seconds values"
+        )
+    tolerance_s = 1e-6 * max(abs(timestep_s), 1.0)
+    for i in range(2, len(times)):
+        step = times[i] - times[i - 1]
+        if abs(step - timestep_s) > tolerance_s:
+            raise DataFormatError(
+                "rows_to_hydrograph: rows are not on a uniform timestep; "
+                "step {0!r} at index {1} does not match the leading step "
+                "{2!r}".format(step, i, timestep_s)
+            )
+
+    return Hydrograph(
+        timestep_s=timestep_s,
+        ordinates_cumecs=tuple(row.q_cumecs for row in sorted_rows),
+        basis=basis,
+        start_time_s=times[0],
+        catchment_id=sorted_rows[0].catchment_id,
+        return_period_yr=sorted_rows[0].return_period_yr,
+    )
 
 
 def compare_runs(
@@ -462,4 +779,46 @@ def compare_runs(
         **both** runs, ordered by catchment then return period, each naming the
         scenario fields that differ.
     """
-    raise NotImplementedError
+    baseline_by_key: Dict[Tuple[str, float], CatchmentEventResult] = {
+        (result.catchment_id, result.return_period_yr): result
+        for result in baseline.catchment_results
+    }
+    comparison_by_key: Dict[Tuple[str, float], CatchmentEventResult] = {
+        (result.catchment_id, result.return_period_yr): result
+        for result in comparison.catchment_results
+    }
+
+    common_keys = sorted(
+        set(baseline_by_key) & set(comparison_by_key),
+        key=lambda key: (key[0], key[1]),
+    )
+
+    differing_assumptions = tuple(
+        field_name
+        for field_name in FINGERPRINT_FIELDS
+        if getattr(baseline.scenario, field_name) != getattr(comparison.scenario, field_name)
+    )
+
+    rows: List[RunComparisonRow] = []
+    for key in common_keys:
+        baseline_result = baseline_by_key[key]
+        comparison_result = comparison_by_key[key]
+        delta_cumecs = comparison_result.peak_cumecs - baseline_result.peak_cumecs
+        if baseline_result.peak_cumecs == 0:
+            delta_percent = 0.0
+        else:
+            delta_percent = 100.0 * delta_cumecs / baseline_result.peak_cumecs
+
+        rows.append(
+            RunComparisonRow(
+                catchment_id=key[0],
+                return_period_yr=key[1],
+                baseline_peak_cumecs=baseline_result.peak_cumecs,
+                comparison_peak_cumecs=comparison_result.peak_cumecs,
+                delta_cumecs=delta_cumecs,
+                delta_percent=delta_percent,
+                differing_assumptions=differing_assumptions,
+            )
+        )
+
+    return tuple(rows)

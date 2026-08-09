@@ -20,18 +20,32 @@ Imports: :mod:`errors`, :mod:`idf`, :mod:`losses`, :mod:`scs`, :mod:`storms`,
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import json
+from dataclasses import dataclass, field, fields as dataclass_fields
 from enum import Enum
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
+from .errors import DataFormatError, InvalidParameterError
 from .idf import IDFCurve
-from .losses import AMCCondition, IaFormulation
+from .losses import AMCCondition, IaFormulation, ia_ratio
 from .scs import DEFAULT_PEAK_RATE_FACTOR, DEFAULT_TIMESTEP_FRACTION
-from .storms import DEFAULT_PEAK_POSITION, StormProfile, StormProfileKind
+from .storms import (
+    SCS_CURVE_KINDS,
+    DEFAULT_PEAK_POSITION,
+    StormProfile,
+    StormProfileKind,
+    alternating_block_profile,
+    profile_from_csv,
+    scs_type_curve_profile,
+    uniform_profile,
+)
 from .tc import DEFAULT_MIN_TC_MINUTES, TcMethod
+from .units import minutes_to_hours
 
 __all__ = [
     "NO_UPLIFT",
+    "FINGERPRINT_FIELDS",
     "HydrographMethod",
     "DesignEvent",
     "Scenario",
@@ -41,6 +55,32 @@ __all__ = [
     "build_storm_profile",
     "design_storm_depths_mm",
 ]
+
+FINGERPRINT_FIELDS: Tuple[str, ...] = (
+    "method",
+    "tc_method",
+    "min_tc_minutes",
+    "ia_formulation",
+    "amc",
+    "apply_amc_conversion",
+    "peak_rate_factor",
+    "idf_id",
+    "storm_profile_kind",
+    "peak_position",
+    "user_profile_path",
+    "default_climate_uplift",
+    "timestep_min",
+    "timestep_fraction",
+    "extras",
+)
+"""The :class:`Scenario` fields :meth:`Scenario.fingerprint` hashes.
+
+Exported so :func:`~qdrainage.hydrology.results.compare_runs` can name exactly
+the same fields when reporting which assumptions differ between two runs, and
+so a test can walk this list to assert every one of them moves the
+fingerprint. ``id``, ``name``, ``created_at_utc`` and ``notes`` are
+deliberately excluded -- they are provenance, not assumptions.
+"""
 
 NO_UPLIFT = 1.0
 """Climate uplift multiplier meaning "no uplift", dimensionless."""
@@ -60,6 +100,48 @@ class HydrographMethod(str, Enum):
 
     SCS_UNIT_HYDROGRAPH = "scs_unit_hydrograph"
     """SCS-CN losses convolved with the SCS dimensionless unit hydrograph."""
+
+
+def _canonical_repr(value: Any) -> str:
+    """Deterministic, process- and hash-seed-independent text for one value.
+
+    Used only by :meth:`Scenario.fingerprint`. Deliberately **not** built on
+    :func:`hash` (salted per interpreter run by ``PYTHONHASHSEED``) or on
+    :func:`repr` of a ``dict``/``set`` (insertion- or hash-order dependent);
+    every container here is walked and its keys sorted explicitly instead.
+
+    Floats are the one case that needs care beyond ``repr``: ``repr`` alone is
+    already round-trip-stable and process-independent for a given float
+    *value*, but ``-0.0`` and ``0.0`` are equal (``-0.0 == 0.0``) while their
+    ``repr`` differs (``'-0.0'`` vs ``'0.0'``), which would let two scenarios
+    that are numerically identical fingerprint differently. That case is
+    normalised away below; integer-valued floats (``5.0``) are left as
+    ``repr`` produces them (``'5.0'``), which is already consistent between
+    processes.
+    """
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, Enum):
+        return _canonical_repr(value.value)
+    if isinstance(value, float):
+        if value == 0.0:
+            value = 0.0  # collapse -0.0 to 0.0 before repr()
+        return repr(value)
+    if isinstance(value, int):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, sort_keys=True)
+    if isinstance(value, Mapping):
+        items = sorted(value.items(), key=lambda kv: str(kv[0]))
+        return "{" + ",".join(
+            "{0}:{1}".format(json.dumps(str(k), sort_keys=True), _canonical_repr(v))
+            for k, v in items
+        ) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_canonical_repr(v) for v in value) + "]"
+    return json.dumps(str(value), sort_keys=True)
 
 
 @dataclass(frozen=True)
@@ -91,7 +173,7 @@ class DesignEvent:
     @property
     def duration_hr(self) -> float:
         """Storm duration, hours."""
-        raise NotImplementedError
+        return minutes_to_hours(self.duration_min)
 
 
 @dataclass(frozen=True)
@@ -197,7 +279,17 @@ class Scenario:
             :func:`hash`), so two scenarios that differ only in name compare
             equal and a run can be matched to its assumptions.
         """
-        raise NotImplementedError
+        # Field participation: exactly FINGERPRINT_FIELDS, in that fixed
+        # order -- see its docstring for why id/name/created_at_utc/notes are
+        # excluded. _canonical_repr sorts every dict by key itself, so the
+        # dict literal's own insertion order below is not load-bearing; the
+        # explicit field list is what keeps this reproducible if a field is
+        # ever reordered on the dataclass.
+        payload = {
+            field_name: getattr(self, field_name) for field_name in FINGERPRINT_FIELDS
+        }
+        canonical = _canonical_repr(payload)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> Dict[str, Any]:
         """Flat, JSON-serialisable representation for the GeoPackage.
@@ -207,7 +299,15 @@ class Scenario:
             string values, ``None`` stays ``None``. Units are unchanged --
             minutes stay minutes.
         """
-        raise NotImplementedError
+        result: Dict[str, Any] = {}
+        for f in dataclass_fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, Enum):
+                value = value.value
+            elif f.name == "extras":
+                value = dict(value)
+            result[f.name] = value
+        return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Scenario":
@@ -225,7 +325,44 @@ class Scenario:
                 unrecognised -- an unknown value is never coerced to a default,
                 because that would silently change results.
         """
-        raise NotImplementedError
+        enum_fields: Dict[str, type] = {
+            "method": HydrographMethod,
+            "tc_method": TcMethod,
+            "ia_formulation": IaFormulation,
+            "amc": AMCCondition,
+            "storm_profile_kind": StormProfileKind,
+        }
+
+        for required_field in ("id", "name"):
+            if required_field not in data:
+                raise DataFormatError(
+                    "Scenario.from_dict: missing required key {0!r}".format(
+                        required_field
+                    )
+                )
+
+        kwargs: Dict[str, Any] = {}
+        for f in dataclass_fields(cls):
+            if f.name not in data:
+                continue
+            value = data[f.name]
+            if f.name in enum_fields and value is not None:
+                enum_cls = enum_fields[f.name]
+                try:
+                    value = enum_cls(value)
+                except ValueError:
+                    raise DataFormatError(
+                        "Scenario.from_dict: unrecognised value {0!r} for "
+                        "field {1!r}".format(value, f.name)
+                    )
+            elif f.name == "extras" and value is not None:
+                value = dict(value)
+            kwargs[f.name] = value
+
+        try:
+            return cls(**kwargs)
+        except TypeError as exc:
+            raise DataFormatError("Scenario.from_dict: {0}".format(exc))
 
     def describe(self) -> Tuple[str, ...]:
         """One-line assumption strings for the UI's assumptions strip.
@@ -235,7 +372,29 @@ class Scenario:
             ``"Ia = 0.20 S"``, ``"AMC II (no conversion)"``, ``"PRF 484"``,
             ``"uplift x1.00"``. The GUI wraps each in ``tr()``.
         """
-        raise NotImplementedError
+        amc_labels = {
+            AMCCondition.AMC_I: "AMC I",
+            AMCCondition.AMC_II: "AMC II",
+            AMCCondition.AMC_III: "AMC III",
+        }
+        conversion = "converted" if self.apply_amc_conversion else "no conversion"
+        timestep_label = (
+            "auto (<= {0:.3f} x Tc)".format(self.timestep_fraction)
+            if self.timestep_min is None
+            else "{0:g} min".format(self.timestep_min)
+        )
+
+        return (
+            "Tc: {0} (floor {1:g} min)".format(
+                self.tc_method.value, self.min_tc_minutes
+            ),
+            "Ia = {0:.2f} S".format(ia_ratio(self.ia_formulation)),
+            "{0} ({1})".format(amc_labels[self.amc], conversion),
+            "PRF {0:g}".format(self.peak_rate_factor),
+            "uplift x{0:.2f}".format(self.default_climate_uplift),
+            "storm profile: {0}".format(self.storm_profile_kind.value),
+            "timestep: {0}".format(timestep_label),
+        )
 
     def validate(self) -> None:
         """Check every field against its valid range.
@@ -248,7 +407,43 @@ class Scenario:
         Raises:
             InvalidParameterError: On the first field that fails.
         """
-        raise NotImplementedError
+        if self.min_tc_minutes < 0:
+            raise InvalidParameterError(
+                "Scenario.validate: min_tc_minutes must be non-negative, "
+                "got {0!r}".format(self.min_tc_minutes)
+            )
+        if self.peak_rate_factor <= 0:
+            raise InvalidParameterError(
+                "Scenario.validate: peak_rate_factor must be positive, got "
+                "{0!r}".format(self.peak_rate_factor)
+            )
+        if not (0.0 <= self.peak_position <= 1.0):
+            raise InvalidParameterError(
+                "Scenario.validate: peak_position must be between 0 and 1, "
+                "got {0!r}".format(self.peak_position)
+            )
+        if self.default_climate_uplift <= 0:
+            raise InvalidParameterError(
+                "Scenario.validate: default_climate_uplift must be "
+                "positive, got {0!r}".format(self.default_climate_uplift)
+            )
+        if self.timestep_min is not None and self.timestep_min <= 0:
+            raise InvalidParameterError(
+                "Scenario.validate: timestep_min must be positive when "
+                "set, got {0!r}".format(self.timestep_min)
+            )
+        if not (0.0 < self.timestep_fraction <= 1.0):
+            raise InvalidParameterError(
+                "Scenario.validate: timestep_fraction must be between 0 "
+                "(exclusive) and 1 (inclusive), got {0!r}".format(
+                    self.timestep_fraction
+                )
+            )
+        if self.storm_profile_kind == StormProfileKind.USER_CSV and not self.user_profile_path:
+            raise InvalidParameterError(
+                "Scenario.validate: storm_profile_kind is USER_CSV but "
+                "user_profile_path is not set"
+            )
 
 
 def make_design_events(
@@ -273,7 +468,46 @@ def make_design_events(
         InvalidParameterError: If the sequence is empty, a return period is not
             positive, or the uplift is not positive.
     """
-    raise NotImplementedError
+    if len(return_periods_yr) == 0:
+        raise InvalidParameterError(
+            "make_design_events: return_periods_yr must not be empty"
+        )
+    if climate_uplift <= 0:
+        raise InvalidParameterError(
+            "make_design_events: climate_uplift must be positive, got "
+            "{0!r}".format(climate_uplift)
+        )
+    for return_period_yr in return_periods_yr:
+        if return_period_yr <= 0:
+            raise InvalidParameterError(
+                "make_design_events: return periods must be positive, got "
+                "{0!r}".format(return_period_yr)
+            )
+
+    return tuple(
+        DesignEvent(
+            return_period_yr=return_period_yr,
+            duration_min=duration_min,
+            climate_uplift=climate_uplift,
+            name=_design_event_name(return_period_yr, duration_min, climate_uplift),
+        )
+        for return_period_yr in return_periods_yr
+    )
+
+
+def _design_event_name(
+    return_period_yr: float, duration_min: float, climate_uplift: float
+) -> str:
+    """Untranslated label for a design event, e.g. ``"100-yr, 6 hr, +20%"``."""
+    if duration_min > 0 and duration_min % 60.0 == 0.0:
+        duration_label = "{0:g} hr".format(duration_min / 60.0)
+    else:
+        duration_label = "{0:g} min".format(duration_min)
+
+    label = "{0:g}-yr, {1}".format(return_period_yr, duration_label)
+    if abs(climate_uplift - NO_UPLIFT) > 1e-9:
+        label += ", {0:+.0f}%".format((climate_uplift - NO_UPLIFT) * 100.0)
+    return label
 
 
 def total_rainfall_depth_mm(
@@ -295,7 +529,8 @@ def total_rainfall_depth_mm(
     Raises:
         IDFRangeError: If the duration or return period is outside the curve.
     """
-    raise NotImplementedError
+    duration = event.duration_min if duration_min is None else duration_min
+    return idf.depth_mm(duration, event.return_period_yr) * event.climate_uplift
 
 
 def design_intensity_mm_per_hr(
@@ -316,7 +551,8 @@ def design_intensity_mm_per_hr(
     Raises:
         IDFRangeError: If the duration or return period is outside the curve.
     """
-    raise NotImplementedError
+    duration = event.duration_min if duration_min is None else duration_min
+    return idf.intensity(duration, event.return_period_yr) * event.climate_uplift
 
 
 def build_storm_profile(
@@ -345,7 +581,36 @@ def build_storm_profile(
         InvalidParameterError: If the scenario's profile configuration is
             incomplete (e.g. USER_CSV with no path).
     """
-    raise NotImplementedError
+    kind = scenario.storm_profile_kind
+
+    if kind == StormProfileKind.ALTERNATING_BLOCK:
+        return alternating_block_profile(
+            idf,
+            event.duration_min,
+            event.return_period_yr,
+            timestep_min,
+            peak_position=scenario.peak_position,
+        )
+
+    if kind in SCS_CURVE_KINDS:
+        return scs_type_curve_profile(kind, timestep_min, event.duration_min)
+
+    if kind == StormProfileKind.UNIFORM:
+        return uniform_profile(event.duration_min, timestep_min)
+
+    if kind == StormProfileKind.USER_CSV:
+        if not scenario.user_profile_path:
+            raise InvalidParameterError(
+                "build_storm_profile: storm_profile_kind is USER_CSV but "
+                "scenario.user_profile_path is not set"
+            )
+        return profile_from_csv(
+            scenario.user_profile_path, timestep_min, event.duration_min
+        )
+
+    raise InvalidParameterError(
+        "build_storm_profile: unrecognised storm_profile_kind {0!r}".format(kind)
+    )
 
 
 def design_storm_depths_mm(
@@ -366,4 +631,6 @@ def design_storm_depths_mm(
         Incremental rainfall depths in millimetres, one per timestep, summing to
         the uplifted total depth.
     """
-    raise NotImplementedError
+    profile = build_storm_profile(scenario, event, idf, timestep_min)
+    total_depth_mm = total_rainfall_depth_mm(event, idf)
+    return profile.depths_mm(total_depth_mm)

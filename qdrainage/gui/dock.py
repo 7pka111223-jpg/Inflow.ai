@@ -4,10 +4,17 @@ Renders the fixed seven-step workflow (register DEM -> derive terrain ->
 define catchments -> assign parameters -> assign rainfall -> run ->
 results, see :mod:`qdrainage.gui.workflow`) and hosts manual catchment
 drawing (task 4.1), pour-point delineation and the terrain-comparison
-overlay (task 4.2), and catchment parameter derivation (task 4.3). The
-remaining steps are still clearly-marked placeholders -- the rainfall panel
-(task 5.1) and the results tabs (task 5.4) are out of this task's scope and
-are left as disabled, labelled sections rather than stubbed-out behaviour.
+overlay (task 4.2), catchment parameter derivation (task 4.3), and the
+always-visible assumptions strip (task 4.4,
+:mod:`qdrainage.gui.assumptions_strip`). The remaining steps are still
+clearly-marked placeholders -- the rainfall panel (task 5.1) and the
+results tabs (task 5.4) are out of this task's scope and are left as
+disabled, labelled sections rather than stubbed-out behaviour. The
+results-to-layer join (also task 4.4,
+:mod:`qdrainage.gui.results_join`/:mod:`qdrainage.gui.results_layer`) is
+not wired into this dock yet either, since it consumes a
+:class:`~qdrainage.hydrology.results.RunResult` that only task 5.2's run
+mechanism produces.
 
 Catchment parameter derivation
 -------------------------------
@@ -166,6 +173,7 @@ from ..terrain import (
     snap_pour_point,
     upstream_mask,
 )
+from .assumptions_strip import AssumptionsStripWidget
 from .geometry import coverage_diagnostic, detect_overlaps, polygon_area
 from .tools.draw_catchment import DrawCatchmentTool
 from .tools.pour_point import PourPointTool
@@ -207,6 +215,13 @@ class QDrainageDock(QDockWidget):
 
         # WorkflowStep -> display QLabel, built once in _build_ui.
         self._step_labels: Dict[WorkflowStep, QLabel] = {}
+
+        # Assumptions strip (task 4.4): always visible, built once in
+        # _build_ui. No scenario editor or run mechanism exists yet
+        # (tasks 5.1/5.2), so it stays in its placeholder state for now --
+        # see qdrainage.gui.assumptions_strip's module docstring for the
+        # set_scenario()/set_run_result() wiring a future task performs.
+        self._assumptions_strip: Optional[AssumptionsStripWidget] = None
 
         # Literal, self.tr()-wrapped display strings -- see the module
         # docstring on why qdrainage.gui.workflow itself never picks
@@ -260,6 +275,7 @@ class QDrainageDock(QDockWidget):
 
         layout.addWidget(self._build_model_group())
         layout.addWidget(self._build_workflow_group())
+        layout.addWidget(self._build_assumptions_strip())
         layout.addWidget(self._build_dem_group())
         layout.addWidget(self._build_catchments_group())
         layout.addWidget(self._build_pour_point_group())
@@ -309,6 +325,19 @@ class QDrainageDock(QDockWidget):
             self._step_labels[step] = label
             layout.addWidget(label)
         return group
+
+    def _build_assumptions_strip(self) -> AssumptionsStripWidget:
+        """Build the always-visible assumptions strip (task 4.4).
+
+        Unlike every other group in this method, this one is never disabled
+        and never gated by a workflow step -- the whole point is that it is
+        visible regardless of where the user is in the workflow, so the Tc
+        method/Ia ratio/AMC/PRF/uplift assumptions are never out of sight.
+        See :mod:`qdrainage.gui.assumptions_strip` for why it starts, and
+        for now stays, in its placeholder state.
+        """
+        self._assumptions_strip = AssumptionsStripWidget(self)
+        return self._assumptions_strip
 
     def _build_dem_group(self) -> QGroupBox:
         group = QGroupBox(self.tr("DEM"), self)

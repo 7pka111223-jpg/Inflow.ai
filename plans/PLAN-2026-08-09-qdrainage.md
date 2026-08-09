@@ -209,7 +209,12 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** Running "D8 flow direction" on the example DEM in QGIS produces a raster whose values match `qdrainage.terrain.d8` computed directly on the same array; the progress bar advances and Cancel stops the run within a few seconds; a 25-million-cell DEM triggers the warning; a DEM tagged as feet produces slopes 3.28× smaller than the same DEM tagged as metres.
 **Depends on:** 2.2, 3.1
 
-### Task 3.3 [model: claude-sonnet-5 | effort: high]
+### Task 3.3 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-09 (pure logic verified; QGIS parts NOT run)
+
+> **Verified independently:** all-`NO_FLOW` blocks emit no arrow; mixed blocks ignore zeros; modal tie-break follows `D8_CANONICAL_ORDER` (E beats S, S beats N, SE beats NE); `estimated_block_count` gives exactly 100.0x reduction from n=1 to n=10 and keeps partial edge blocks (305x305 at n=10 -> 961). Rotation comes from `terrain.D8_ROTATION_DEGREES`, not a second table. **525 tests.**
+> **⚠ FOR TASK 6.3 TO CHECK VISUALLY:** the `.qml` binds data-defined `angle` directly to `rotation`. QGIS marker angle is documented as clockwise from north, matching `D8_ROTATION_DEGREES` — but nobody has confirmed QGIS's built-in arrow marker is drawn pointing north at angle 0. **If it is not, every arrow is systematically rotated and will still look plausible.** Also unverified: `context.getMapLayer(dest_id)` resolving the new sink in `postProcessAlgorithm` (wrapped so a wrong assumption degrades to a missing style plus a warning, not a crash).
+> **Policies fixed here:** partial edge blocks kept; modal tie-break by lowest canonical index. Note the canonical order happens to coincide with ascending ESRI code value — the implementation does not rely on that coincidence, but a test cannot distinguish the two rules.
+
 **Context:** The flow arrows are the plugin's most persuasive visual output, and one arrow per cell on a 10-million-cell DEM will kill the canvas — decimation is not optional.
 **Inputs:** D8 direction raster from task 3.2.
 **Work:** Implement an algorithm and a dock action that generate a point layer of flow-direction arrows: sample the D8 raster in N×N blocks taking the **modal direction** per block, emit one point per block with a `rotation` attribute in degrees, and apply a rotation-data-defined arrow marker symbol via `QgsMarkerSymbol` so arrows point downslope. Add an **arrow density slider** (1 arrow per N×N cells) that regenerates on change. Ship the symbology as a `.qml` style file loaded from `resources/`.

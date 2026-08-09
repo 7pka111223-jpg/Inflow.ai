@@ -13,6 +13,12 @@ rather than by re-calling the implementation under test. These are labelled
 "Analytic check" rather than attributed to a specific reproduced textbook
 example, per instructions: do not fabricate a citation for a number that
 cannot be confidently verified.
+
+One genuine published worked example *is* reproduced in full: TR-55 (1986)
+Example 3-1 (the Dyer County, Tennessee watershed), covering all three
+TR-55 segment types plus their sum -- see the "TR-55 Example 3-1" section
+below, where each test cites the source and states its tolerance relative to
+the source's own rounding precision.
 """
 
 from __future__ import annotations
@@ -380,6 +386,141 @@ def test_tr55_flow_path_total_length_m():
     )
 
     assert flow_path.total_length_m == pytest.approx(330.0)
+
+
+# ---------------------------------------------------------------------------
+# TR-55 Example 3-1 -- genuine published worked example
+#
+# Source: USDA Soil Conservation Service (now NRCS), "Urban Hydrology for
+# Small Watersheds", Technical Release 55 (TR-55), 2nd ed., June 1986,
+# Chapter 3, Example 3-1. A watershed in Dyer County, northwestern Tennessee;
+# Tc is computed to outlet point D along path A-B-C-D.
+#
+# Published worksheet values (Tt, hours):
+#   AB  sheet flow,              n=0.24, L=100 ft,  s=0.01,  P2=3.6 in -> 0.30
+#   BC  shallow concentrated,    unpaved, L=1400 ft, s=0.01           -> 0.24
+#   CD  channel (Manning),       n=0.05, area=27 ft2, wp=28.2 ft,
+#                                 s=0.005, L=7300 ft                  -> 0.99
+#   Total Tc                                                          -> 1.53
+#
+# Inputs are converted from the published imperial units to SI at the test
+# boundary (ft_to_m, in_to_mm) -- exactly the conversion path a user's data
+# takes through the GUI -- and passed to the SI-signature functions under
+# test.
+#
+# Tolerance: the published Tt values are rounded to two decimal places in
+# hours, so each carries roughly +/-0.005 hr of inherent rounding. A strict
+# 1% relative band is *tighter* than that rounding for the two shorter
+# segments (1% of 0.30 hr = 0.003 hr; 1% of 0.24 hr = 0.0024 hr), so those
+# two assertions use an absolute tolerance of 0.005 hr instead, per the
+# published precision, rather than silently loosening a "1%" label to mean
+# something else. The channel segment and the total are asserted at a strict
+# relative 1%, which is already looser than their rounding.
+# ---------------------------------------------------------------------------
+
+
+def test_tr55_example_3_1_sheet_flow_segment_ab():
+    """TR-55 (1986) Example 3-1, segment AB (sheet flow). Published Tt = 0.30 hr.
+
+    Computed value (0.2959 hr) differs from the published, rounded figure by
+    about 1.37% -- entirely explained by the print rounding of "0.30" to two
+    decimal places (+/-0.005 hr = +/-1.67% of 0.30 hr) -- so this assertion
+    uses that absolute tolerance rather than a strict 1% relative one.
+    """
+    segment = tc.SheetFlowSegment(
+        length_m=units.ft_to_m(100.0),
+        slope=0.01,
+        mannings_n=0.24,
+        p2_24h_mm=units.in_to_mm(3.6),
+    )
+
+    published_hours = 0.30
+    result_hours = tc.tr55_sheet_flow_minutes(segment) / 60.0
+
+    assert result_hours == pytest.approx(published_hours, abs=0.005)
+
+
+def test_tr55_example_3_1_shallow_concentrated_segment_bc():
+    """TR-55 (1986) Example 3-1, segment BC (shallow concentrated, unpaved).
+
+    Published Tt = 0.24 hr. Computed value differs by about 0.43%, within a
+    strict 1% relative band.
+    """
+    segment = tc.ShallowConcentratedSegment(
+        length_m=units.ft_to_m(1400.0),
+        slope=0.01,
+        surface=tc.ShallowFlowSurface.UNPAVED,
+    )
+
+    published_hours = 0.24
+    result_hours = tc.tr55_shallow_concentrated_minutes(segment) / 60.0
+
+    assert result_hours == pytest.approx(published_hours, rel=0.01)
+
+
+def test_tr55_example_3_1_channel_segment_cd():
+    """TR-55 (1986) Example 3-1, segment CD (channel, Manning).
+
+    Published Tt = 0.99 hr, from R = area / wetted perimeter = 27 / 28.2 ft.
+    The published worksheet uses the imperial Manning form with the rounded
+    1.49 coefficient; this implementation uses the exact SI form (no
+    coefficient, R in metres, mathematically equivalent up to the rounding of
+    1.49 itself, since the true conversion factor is (ft/m)^(1/3) =
+    1.485904...). Computed value differs from the published figure by about
+    0.34%, within a strict 1% relative band.
+    """
+    hydraulic_radius_ft = 27.0 / 28.2
+    segment = tc.ChannelSegment(
+        length_m=units.ft_to_m(7300.0),
+        slope=0.005,
+        mannings_n=0.05,
+        hydraulic_radius_m=units.ft_to_m(hydraulic_radius_ft),
+    )
+
+    published_hours = 0.99
+    result_hours = tc.tr55_channel_flow_minutes(segment) / 60.0
+
+    assert result_hours == pytest.approx(published_hours, rel=0.01)
+
+
+def test_tr55_example_3_1_total_tc():
+    """TR-55 (1986) Example 3-1, full three-segment path A-B-C-D.
+
+    Published total Tc = 0.30 + 0.24 + 0.99 = 1.53 hr. Computed value
+    (1.5303 hr) differs by about 0.017%, well within a strict 1% relative
+    band -- the per-segment rounding partially cancels in the sum.
+    """
+    hydraulic_radius_ft = 27.0 / 28.2
+    flow_path = tc.TR55FlowPath(
+        sheet=(
+            tc.SheetFlowSegment(
+                length_m=units.ft_to_m(100.0),
+                slope=0.01,
+                mannings_n=0.24,
+                p2_24h_mm=units.in_to_mm(3.6),
+            ),
+        ),
+        shallow=(
+            tc.ShallowConcentratedSegment(
+                length_m=units.ft_to_m(1400.0),
+                slope=0.01,
+                surface=tc.ShallowFlowSurface.UNPAVED,
+            ),
+        ),
+        channel=(
+            tc.ChannelSegment(
+                length_m=units.ft_to_m(7300.0),
+                slope=0.005,
+                mannings_n=0.05,
+                hydraulic_radius_m=units.ft_to_m(hydraulic_radius_ft),
+            ),
+        ),
+    )
+
+    published_hours = 1.53
+    result_hours = tc.tr55_tc_minutes(flow_path) / 60.0
+
+    assert result_hours == pytest.approx(published_hours, rel=0.01)
 
 
 # ---------------------------------------------------------------------------

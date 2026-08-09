@@ -139,12 +139,14 @@ from qgis.core import (
     QgsProject,
     QgsRasterLayer,
     QgsVectorLayer,
+    QgsWkbTypes,
 )
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDockWidget,
+    QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -159,6 +161,7 @@ from qgis.PyQt.QtWidgets import (
 
 from ..hydrology.catchment import Catchment, Point2D
 from ..hydrology.errors import InsufficientDataError
+from ..hydrology.losses import CN_MAX, CN_MIN
 from ..hydrology.tc import DEFAULT_MIN_TC_MINUTES, TcMethod, time_of_concentration
 from ..model.gpkg import ModelError, ModelGeoPackage, SchemaVersionError
 from ..provider.common import require_projected_crs
@@ -175,6 +178,17 @@ from ..terrain import (
 )
 from .assumptions_strip import AssumptionsStripWidget
 from .geometry import coverage_diagnostic, detect_overlaps, polygon_area
+from .lookup import (
+    LookupTableError,
+    OverlayPolygon,
+    area_weighted_c,
+    area_weighted_cn,
+    default_c_table_path,
+    default_cn_table_path,
+    load_c_table,
+    load_cn_table,
+    manual_entry_note,
+)
 from .tools.draw_catchment import DrawCatchmentTool
 from .tools.pour_point import PourPointTool
 from .workflow import BlockedReason, ModelState, WorkflowStep, compute_step_statuses
@@ -212,6 +226,15 @@ class QDrainageDock(QDockWidget):
         # derivation needs too, so there is no separate "browse direction"
         # control here.
         self._filled_dem_layer: Optional[QgsRasterLayer] = None
+
+        # CN/C lookup-table assignment (task 4.5). The two table paths
+        # default to the shipped, editable CSVs
+        # (qdrainage/resources/lookup/) and are only ever re-pointed by
+        # the user via "Browse..." -- see qdrainage.gui.lookup's module
+        # docstring for why both are user-verifiable inputs, not software
+        # outputs.
+        self._cn_table_path: str = default_cn_table_path()
+        self._c_table_path: str = default_c_table_path()
 
         # WorkflowStep -> display QLabel, built once in _build_ui.
         self._step_labels: Dict[WorkflowStep, QLabel] = {}
@@ -280,6 +303,7 @@ class QDrainageDock(QDockWidget):
         layout.addWidget(self._build_catchments_group())
         layout.addWidget(self._build_pour_point_group())
         layout.addWidget(self._build_parameters_group())
+        layout.addWidget(self._build_lookup_group())
         layout.addWidget(self._build_placeholder_group(WorkflowStep.ASSIGN_RAINFALL))
         layout.addWidget(self._build_placeholder_group(WorkflowStep.RUN))
         layout.addWidget(self._build_placeholder_group(WorkflowStep.RESULTS))
@@ -572,6 +596,134 @@ class QDrainageDock(QDockWidget):
 
         return group
 
+    def _build_lookup_group(self) -> QGroupBox:
+        """CN/C lookup-table assignment (task 4.5).
+
+        Two independent paths, mirroring
+        :mod:`qdrainage.gui.lookup`'s own split: area-weighted assignment
+        from a user-supplied landuse (and, for CN, soil-group) polygon
+        layer, or a manually typed value -- see the module docstring for
+        why neither is a lesser option than the other. Both write through
+        :meth:`~qdrainage.model.gpkg.ModelGeoPackage.write_cn_assignment` /
+        :meth:`~qdrainage.model.gpkg.ModelGeoPackage.write_c_assignment`,
+        so ``cn_note``/``runoff_coefficient_note`` are always set together
+        with the value, whichever path produced it.
+        """
+        group = QGroupBox(self.tr("CN / C Assignment"), self)
+        layout = QVBoxLayout(group)
+
+        note = QLabel(
+            self.tr(
+                "Curve numbers (CN) and Rational-method runoff "
+                "coefficients (C) are user-verifiable inputs, not software "
+                "outputs -- see 'About QDrainage' and "
+                "docs/lookup-tables.md. Area-weighted assignment "
+                "intersects every catchment with the landuse layer below "
+                "and looks values up from the CSV tables; a catchment the "
+                "layer does not fully cover is reported, not silently "
+                "averaged over the covered part alone."
+            ),
+            group,
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        self._cn_table_label = QLabel(
+            self.tr("CN table: {0}").format(self._cn_table_path), group
+        )
+        self._cn_table_label.setWordWrap(True)
+        layout.addWidget(self._cn_table_label)
+        cn_table_button = QPushButton(self.tr("Browse CN Table..."), group)
+        cn_table_button.setToolTip(
+            self.tr("Defaults to the shipped, TR-55-cited cn_tr55.csv; point this at your own edited copy.")
+        )
+        cn_table_button.clicked.connect(self._on_browse_cn_table_clicked)
+        layout.addWidget(cn_table_button)
+
+        self._c_table_label = QLabel(
+            self.tr("C table: {0}").format(self._c_table_path), group
+        )
+        self._c_table_label.setWordWrap(True)
+        layout.addWidget(self._c_table_label)
+        c_table_button = QPushButton(self.tr("Browse C Table..."), group)
+        c_table_button.setToolTip(
+            self.tr(
+                "Defaults to the shipped, indicative c_values.csv -- "
+                "replace it with values from your local drainage standard "
+                "(in the UK, CIRIA C753) before relying on it."
+            )
+        )
+        c_table_button.clicked.connect(self._on_browse_c_table_clicked)
+        layout.addWidget(c_table_button)
+
+        layer_row = QHBoxLayout()
+        layer_row.addWidget(QLabel(self.tr("Landuse layer:"), group))
+        self._lookup_layer_combo = QComboBox(group)
+        self._lookup_layer_combo.currentIndexChanged.connect(self._on_lookup_layer_changed)
+        layer_row.addWidget(self._lookup_layer_combo)
+        refresh_layers_button = QPushButton(self.tr("Refresh Layers"), group)
+        refresh_layers_button.setToolTip(
+            self.tr("Re-scan the current project for polygon vector layers.")
+        )
+        refresh_layers_button.clicked.connect(self._refresh_lookup_layers_combo)
+        layer_row.addWidget(refresh_layers_button)
+        layout.addLayout(layer_row)
+
+        land_use_row = QHBoxLayout()
+        land_use_row.addWidget(QLabel(self.tr("Land use field:"), group))
+        self._land_use_field_combo = QComboBox(group)
+        land_use_row.addWidget(self._land_use_field_combo)
+        layout.addLayout(land_use_row)
+
+        hsg_row = QHBoxLayout()
+        hsg_row.addWidget(QLabel(self.tr("Hydrologic soil group field (CN only):"), group))
+        self._hsg_field_combo = QComboBox(group)
+        hsg_row.addWidget(self._hsg_field_combo)
+        layout.addLayout(hsg_row)
+
+        assign_buttons = QHBoxLayout()
+        assign_cn_button = QPushButton(self.tr("Assign CN from Layer"), group)
+        assign_cn_button.clicked.connect(self._on_assign_cn_from_layer_clicked)
+        assign_buttons.addWidget(assign_cn_button)
+        assign_c_button = QPushButton(self.tr("Assign C from Layer"), group)
+        assign_c_button.clicked.connect(self._on_assign_c_from_layer_clicked)
+        assign_buttons.addWidget(assign_c_button)
+        layout.addLayout(assign_buttons)
+
+        manual_row = QHBoxLayout()
+        manual_row.addWidget(QLabel(self.tr("Catchment:"), group))
+        self._manual_catchment_combo = QComboBox(group)
+        manual_row.addWidget(self._manual_catchment_combo)
+        layout.addLayout(manual_row)
+
+        manual_cn_row = QHBoxLayout()
+        self._manual_cn_spin = QDoubleSpinBox(group)
+        self._manual_cn_spin.setRange(CN_MIN, CN_MAX)
+        self._manual_cn_spin.setDecimals(1)
+        self._manual_cn_spin.setValue(CN_MIN)
+        manual_cn_row.addWidget(self._manual_cn_spin)
+        manual_cn_button = QPushButton(self.tr("Set Manual CN"), group)
+        manual_cn_button.clicked.connect(self._on_set_manual_cn_clicked)
+        manual_cn_row.addWidget(manual_cn_button)
+        layout.addLayout(manual_cn_row)
+
+        manual_c_row = QHBoxLayout()
+        self._manual_c_spin = QDoubleSpinBox(group)
+        self._manual_c_spin.setRange(0.0, 1.0)
+        self._manual_c_spin.setDecimals(2)
+        self._manual_c_spin.setSingleStep(0.05)
+        manual_c_row.addWidget(self._manual_c_spin)
+        manual_c_button = QPushButton(self.tr("Set Manual C"), group)
+        manual_c_button.clicked.connect(self._on_set_manual_c_clicked)
+        manual_c_row.addWidget(manual_c_button)
+        layout.addLayout(manual_c_row)
+
+        self._lookup_status_label = QLabel(self.tr("No model open."), group)
+        self._lookup_status_label.setWordWrap(True)
+        layout.addWidget(self._lookup_status_label)
+
+        return group
+
     def _build_placeholder_group(self, step: WorkflowStep) -> QGroupBox:
         group = QGroupBox(self._step_names[step], self)
         layout = QVBoxLayout(group)
@@ -648,6 +800,9 @@ class QDrainageDock(QDockWidget):
         self._refresh_workflow()
         self._refresh_catchments()
         self._refresh_parameters_status()
+        self._refresh_lookup_layers_combo()
+        self._refresh_manual_catchment_combo()
+        self._refresh_lookup_status()
 
     def _refresh_model_label(self) -> None:
         if self._model_path is None:
@@ -1640,6 +1795,314 @@ class QDrainageDock(QDockWidget):
         )
         for name in stale_names:
             self._stale_list.addItem(name)
+
+    # ------------------------------------------------------------------
+    # CN/C lookup-table assignment (task 4.5)
+    # ------------------------------------------------------------------
+    #
+    # Everything that can go wrong with the arithmetic here -- the CSV
+    # loading, the area weighting itself, and in particular the
+    # "catchment only partially covered by the landuse layer" case -- is
+    # pure Python in qdrainage.gui.lookup and is genuinely unit tested in
+    # tests/test_lookup.py without QGIS. Everything below is QGIS-facing
+    # glue only: reading a QgsVectorLayer's polygon features into
+    # qdrainage.gui.lookup.OverlayPolygon, and writing the result back
+    # through ModelGeoPackage.write_cn_assignment / write_c_assignment.
+    # Not exercised by this repository's test suite -- see the module
+    # docstring.
+
+    def _on_browse_cn_table_clicked(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self, self.tr("CN Lookup Table"), self._cn_table_path, self.tr("CSV files (*.csv);;All files (*)")
+        )
+        if not path:
+            return
+        self._cn_table_path = path
+        self._cn_table_label.setText(self.tr("CN table: {0}").format(path))
+
+    def _on_browse_c_table_clicked(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self, self.tr("C Lookup Table"), self._c_table_path, self.tr("CSV files (*.csv);;All files (*)")
+        )
+        if not path:
+            return
+        self._c_table_path = path
+        self._c_table_label.setText(self.tr("C table: {0}").format(path))
+
+    def _refresh_lookup_layers_combo(self) -> None:
+        """Repopulate the landuse-layer combo from the current project's
+        polygon vector layers.
+
+        Layers can be added to the project independently of anything this
+        dock does, so this is both called from :meth:`_refresh_all` and
+        wired to its own "Refresh Layers" button -- the same reasoning as
+        :meth:`_refresh_compare_combo`, applied to project layers instead
+        of catchment ids.
+        """
+        previous_id = self._lookup_layer_combo.currentData()
+        self._lookup_layer_combo.blockSignals(True)
+        try:
+            self._lookup_layer_combo.clear()
+            for layer in QgsProject.instance().mapLayers().values():
+                if isinstance(layer, QgsVectorLayer) and layer.geometryType() == QgsWkbTypes.PolygonGeometry:
+                    self._lookup_layer_combo.addItem(layer.name(), layer.id())
+            if previous_id is not None:
+                restored = self._lookup_layer_combo.findData(previous_id)
+                if restored >= 0:
+                    self._lookup_layer_combo.setCurrentIndex(restored)
+        finally:
+            self._lookup_layer_combo.blockSignals(False)
+        self._on_lookup_layer_changed()
+
+    def _selected_lookup_layer(self) -> Optional[QgsVectorLayer]:
+        layer_id = self._lookup_layer_combo.currentData()
+        if not layer_id:
+            return None
+        layer = QgsProject.instance().mapLayer(layer_id)
+        return layer if isinstance(layer, QgsVectorLayer) else None
+
+    def _on_lookup_layer_changed(self) -> None:
+        layer = self._selected_lookup_layer()
+        self._land_use_field_combo.clear()
+        self._hsg_field_combo.clear()
+        if layer is None:
+            return
+        field_names = [field.name() for field in layer.fields()]
+        self._land_use_field_combo.addItems(field_names)
+        self._hsg_field_combo.addItems(field_names)
+
+    def _refresh_manual_catchment_combo(self) -> None:
+        previous_id = self._manual_catchment_combo.currentData()
+        self._manual_catchment_combo.blockSignals(True)
+        try:
+            self._manual_catchment_combo.clear()
+            if self._model is not None:
+                try:
+                    catchment_ids = self._model.list_catchment_ids()
+                except Exception:  # noqa: BLE001 - defensive, never crash the dock
+                    catchment_ids = ()
+                for catchment_id in catchment_ids:
+                    try:
+                        catchment, _rings = self._model.read_catchment(catchment_id)
+                    except Exception:  # noqa: BLE001 - skip an unreadable row
+                        continue
+                    self._manual_catchment_combo.addItem(catchment.name, catchment.id)
+            if previous_id is not None:
+                restored = self._manual_catchment_combo.findData(previous_id)
+                if restored >= 0:
+                    self._manual_catchment_combo.setCurrentIndex(restored)
+        finally:
+            self._manual_catchment_combo.blockSignals(False)
+
+    def _read_overlay_polygons(
+        self,
+        layer: QgsVectorLayer,
+        land_use_field: str,
+        hydrologic_soil_group_field: Optional[str],
+    ) -> List[OverlayPolygon]:
+        """Read a vector layer's polygon features into
+        :class:`qdrainage.gui.lookup.OverlayPolygon`, reprojected into the
+        model CRS -- the same coordinate-transform pattern as
+        :meth:`_to_model_crs`, applied to a whole layer's features instead
+        of a hand-drawn ring."""
+        model_crs_authid = "EPSG:{0}".format(self._model.srs_id)
+        layer_crs = layer.crs()
+        transform: Optional[QgsCoordinateTransform] = None
+        if layer_crs.authid() != model_crs_authid:
+            model_crs = QgsCoordinateReferenceSystem(model_crs_authid)
+            transform = QgsCoordinateTransform(layer_crs, model_crs, QgsProject.instance())
+
+        polygons: List[OverlayPolygon] = []
+        for feature in layer.getFeatures():
+            geom = feature.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            geom = QgsGeometry(geom)
+            if transform is not None:
+                geom.transform(transform)
+            parts = geom.asMultiPolygon() if geom.isMultipart() else [geom.asPolygon()]
+            attributes = {"land_use": str(feature[land_use_field])}
+            if hydrologic_soil_group_field:
+                attributes["hydrologic_soil_group"] = str(feature[hydrologic_soil_group_field])
+            for part in parts:
+                if not part or not part[0]:
+                    continue
+                ring = [(point.x(), point.y()) for point in part[0]]
+                polygons.append(OverlayPolygon(ring=ring, attributes=dict(attributes)))
+        return polygons
+
+    def _on_assign_cn_from_layer_clicked(self) -> None:
+        self._run_lookup_assignment(assign_cn=True)
+
+    def _on_assign_c_from_layer_clicked(self) -> None:
+        self._run_lookup_assignment(assign_cn=False)
+
+    def _run_lookup_assignment(self, assign_cn: bool) -> None:
+        if self._model is None:
+            QMessageBox.warning(
+                self, self.tr("CN/C Assignment"), self.tr("Create or open a model first.")
+            )
+            return
+
+        layer = self._selected_lookup_layer()
+        if layer is None:
+            QMessageBox.warning(
+                self, self.tr("CN/C Assignment"), self.tr("Choose a landuse layer first.")
+            )
+            return
+
+        land_use_field = self._land_use_field_combo.currentText()
+        if not land_use_field:
+            QMessageBox.warning(
+                self, self.tr("CN/C Assignment"), self.tr("Choose the land use field first.")
+            )
+            return
+
+        hsg_field: Optional[str] = None
+        if assign_cn:
+            hsg_field = self._hsg_field_combo.currentText()
+            if not hsg_field:
+                QMessageBox.warning(
+                    self,
+                    self.tr("CN/C Assignment"),
+                    self.tr("Choose the hydrologic soil group field first (CN needs both)."),
+                )
+                return
+
+        try:
+            table = load_cn_table(self._cn_table_path) if assign_cn else load_c_table(self._c_table_path)
+        except LookupTableError as exc:
+            QMessageBox.critical(self, self.tr("CN/C Assignment"), str(exc))
+            return
+
+        try:
+            overlay_polygons = self._read_overlay_polygons(layer, land_use_field, hsg_field)
+        except Exception as exc:  # noqa: BLE001 - never crash the dock on a click
+            QMessageBox.critical(
+                self,
+                self.tr("CN/C Assignment"),
+                self.tr("Could not read '{0}': {1}").format(layer.name(), exc),
+            )
+            return
+
+        try:
+            catchment_ids = self._model.list_catchment_ids()
+        except Exception:  # noqa: BLE001 - defensive, never crash the dock
+            catchment_ids = ()
+
+        updated = 0
+        skipped: List[str] = []
+        for catchment_id in catchment_ids:
+            try:
+                catchment, rings = self._model.read_catchment(catchment_id)
+            except Exception:  # noqa: BLE001 - skip an unreadable row rather than crash
+                continue
+            try:
+                if assign_cn:
+                    result = area_weighted_cn(
+                        rings[0], overlay_polygons, table, source_layer_name=layer.name()
+                    )
+                    self._model.write_cn_assignment(catchment_id, result.value, result.note)
+                else:
+                    result = area_weighted_c(
+                        rings[0], overlay_polygons, table, source_layer_name=layer.name()
+                    )
+                    self._model.write_c_assignment(catchment_id, result.value, result.note)
+                updated += 1
+            except LookupTableError as exc:
+                skipped.append(self.tr("{0}: {1}").format(catchment.name, exc))
+
+        if skipped:
+            self.iface.messageBar().pushMessage(
+                self.tr("CN/C Assignment"),
+                self.tr("{0} catchment(s) could not be assigned: {1}").format(
+                    len(skipped), "; ".join(skipped)
+                ),
+                level=Qgis.Warning,
+            )
+        label = self.tr("CN") if assign_cn else self.tr("C")
+        self.iface.messageBar().pushMessage(
+            self.tr("QDrainage"),
+            self.tr("Assigned {0} for {1} catchment(s) from '{2}'.").format(
+                label, updated, layer.name()
+            ),
+            level=Qgis.Info,
+        )
+        self._refresh_lookup_status()
+        self._refresh_catchments_layer_in_project()
+
+    def _on_set_manual_cn_clicked(self) -> None:
+        self._run_manual_assignment(assign_cn=True)
+
+    def _on_set_manual_c_clicked(self) -> None:
+        self._run_manual_assignment(assign_cn=False)
+
+    def _run_manual_assignment(self, assign_cn: bool) -> None:
+        """The manually-typed alternative to area-weighted assignment --
+        writes through the same
+        :meth:`~qdrainage.model.gpkg.ModelGeoPackage.write_cn_assignment` /
+        :meth:`~qdrainage.model.gpkg.ModelGeoPackage.write_c_assignment`
+        calls, with :func:`qdrainage.gui.lookup.manual_entry_note` as the
+        derivation note, so a manually entered value is recorded exactly
+        as honestly as an area-weighted one -- never left with no note at
+        all.
+        """
+        if self._model is None:
+            QMessageBox.warning(
+                self, self.tr("CN/C Assignment"), self.tr("Create or open a model first.")
+            )
+            return
+        catchment_id = self._manual_catchment_combo.currentData()
+        if not catchment_id:
+            QMessageBox.warning(
+                self, self.tr("CN/C Assignment"), self.tr("Choose a catchment first.")
+            )
+            return
+
+        if assign_cn:
+            value = self._manual_cn_spin.value()
+            note = manual_entry_note(value)
+            self._model.write_cn_assignment(catchment_id, value, note)
+        else:
+            value = self._manual_c_spin.value()
+            note = manual_entry_note(value)
+            self._model.write_c_assignment(catchment_id, value, note)
+
+        label = self.tr("CN") if assign_cn else self.tr("C")
+        self.iface.messageBar().pushMessage(
+            self.tr("QDrainage"),
+            self.tr("Set manual {0} = {1} for the selected catchment.").format(label, value),
+            level=Qgis.Info,
+        )
+        self._refresh_lookup_status()
+        self._refresh_catchments_layer_in_project()
+
+    def _refresh_lookup_status(self) -> None:
+        if self._model is None:
+            self._lookup_status_label.setText(self.tr("No model open."))
+            return
+        try:
+            ids = self._model.list_catchment_ids()
+        except Exception:  # noqa: BLE001 - defensive, never crash the dock
+            ids = ()
+
+        assigned_cn = 0
+        assigned_c = 0
+        for catchment_id in ids:
+            try:
+                catchment, _rings = self._model.read_catchment(catchment_id)
+            except Exception:  # noqa: BLE001 - skip an unreadable row rather than crash
+                continue
+            if catchment.cn is not None:
+                assigned_cn += 1
+            if catchment.runoff_coefficient is not None:
+                assigned_c += 1
+
+        self._lookup_status_label.setText(
+            self.tr("{0} of {1} catchment(s) have a CN; {2} of {1} have a C.").format(
+                assigned_cn, len(ids), assigned_c
+            )
+        )
 
     # ------------------------------------------------------------------
     # Catchment list / overlap / coverage refresh

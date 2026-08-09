@@ -18,6 +18,7 @@ from qgis.PyQt.QtCore import QCoreApplication, Qt
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
 
+from .gui.about_dialog import QDrainageAboutDialog
 from .gui.dock import QDrainageDock
 from .provider.provider import QDrainageProvider
 
@@ -41,11 +42,13 @@ class QDrainagePlugin:
         self.provider: Optional[QDrainageProvider] = None
         self.dock: Optional[QDrainageDock] = None
         self.toolbar_action: Optional[QAction] = None
+        self.about_action: Optional[QAction] = None
 
     def initGui(self) -> None:
         """Called by QGIS once the plugin is loaded into the running session."""
         self.initProcessing()
         self._init_dock()
+        self._init_about_action()
 
     def initProcessing(self) -> None:
         """Create and register :class:`QDrainageProvider`.
@@ -81,6 +84,25 @@ class QDrainagePlugin:
         self.iface.addPluginToMenu(self.tr("QDrainage"), action)
         self.toolbar_action = action
 
+    def _init_about_action(self) -> None:
+        """Add the "About QDrainage" menu action.
+
+        Task 4.5 requires the About dialog to name the shipped CN/C lookup
+        tables as user-verifiable inputs, not software outputs -- see
+        :class:`~qdrainage.gui.about_dialog.QDrainageAboutDialog` and
+        :func:`qdrainage.gui.lookup.lookup_tables_about_text`. Toolbar-icon
+        free by design: this is a menu-only entry, not a toggle a user
+        needs quick access to on every session.
+        """
+        action = QAction(self.tr("About QDrainage..."), self.iface.mainWindow())
+        action.triggered.connect(self._show_about_dialog)
+        self.iface.addPluginToMenu(self.tr("QDrainage"), action)
+        self.about_action = action
+
+    def _show_about_dialog(self) -> None:
+        dialog = QDrainageAboutDialog(parent=self.iface.mainWindow())
+        dialog.exec_()
+
     def unload(self) -> None:
         """Called by QGIS when the plugin is disabled, unloaded or reloaded.
 
@@ -99,6 +121,10 @@ class QDrainagePlugin:
             self.iface.removeToolBarIcon(self.toolbar_action)
             self.iface.removePluginMenu(self.tr("QDrainage"), self.toolbar_action)
             self.toolbar_action = None
+
+        if self.about_action is not None:
+            self.iface.removePluginMenu(self.tr("QDrainage"), self.about_action)
+            self.about_action = None
 
         if self.dock is not None:
             self.dock.prepare_for_unload()

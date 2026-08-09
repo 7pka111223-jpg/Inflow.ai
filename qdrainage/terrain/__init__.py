@@ -19,6 +19,8 @@ Conventions, each documented in exactly one place:
 * **Tie-breaking, edges and voids** -- :mod:`qdrainage.terrain.d8`.
 * **The epsilon increment** -- :mod:`qdrainage.terrain.fill`.
 * **Nodata is NaN, plus a boolean mask** -- :mod:`qdrainage.terrain._common`.
+* **Pour-point snapping, upstream tracing and mask polygonisation** --
+  :mod:`qdrainage.terrain.watershed`.
 
 Dtypes are fixed: elevations ``float32``, direction codes ``uint8``,
 accumulation ``float64`` (see :mod:`qdrainage.terrain.accumulation` for why
@@ -62,11 +64,22 @@ from .errors import (
 )
 from .fill import DEFAULT_EPSILON, FillResult, fill_depressions
 from .pipeline import TerrainAnalysis, analyse_dem
+from .watershed import (
+    DEFAULT_SNAP_RADIUS_CELLS,
+    CatchmentComparison,
+    PourPointSnap,
+    Ring,
+    compare_catchments,
+    polygonize_mask,
+    snap_pour_point,
+    upstream_mask,
+)
 
 __all__ = [
     "CancelledCallback",
     "ProgressCallback",
     "DEFAULT_EPSILON",
+    "DEFAULT_SNAP_RADIUS_CELLS",
     "D8_CANONICAL_ORDER",
     "D8_OFFSETS",
     "D8_ROTATION_DEGREES",
@@ -80,7 +93,10 @@ __all__ = [
     "NORTH",
     "NORTHEAST",
     "NO_FLOW",
+    "CatchmentComparison",
     "FillResult",
+    "PourPointSnap",
+    "Ring",
     "TerrainAnalysis",
     "TerrainError",
     "InvalidGridError",
@@ -88,12 +104,16 @@ __all__ = [
     "TerrainCancelledError",
     "analyse_dem",
     "canonical_index",
+    "compare_catchments",
     "fill_depressions",
     "flow_accumulation",
     "flow_direction",
     "flow_receivers",
     "is_valid_code",
     "offset_for_code",
+    "polygonize_mask",
     "rotation_degrees",
+    "snap_pour_point",
+    "upstream_mask",
     "valid_code_lookup",
 ]

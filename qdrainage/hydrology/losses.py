@@ -26,7 +26,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Sequence, Tuple
+from typing import List, Sequence, Tuple
+
+from .errors import DataFormatError, InvalidParameterError
 
 __all__ = [
     "S_NUMERATOR_MM",
@@ -154,7 +156,9 @@ class LossResult:
     @property
     def runoff_ratio(self) -> float:
         """``Q / P``, dimensionless; 0 when ``P`` is 0."""
-        raise NotImplementedError
+        if self.rainfall_mm == 0:
+            return 0.0
+        return self.runoff_depth_mm / self.rainfall_mm
 
 
 @dataclass(frozen=True)
@@ -193,12 +197,12 @@ class ExcessRainfall:
         Equal to ``loss.runoff_depth_mm`` within floating-point tolerance; the
         implementing task asserts this.
         """
-        raise NotImplementedError
+        return sum(self.incremental_excess_mm)
 
     @property
     def duration_min(self) -> float:
         """Series duration, minutes."""
-        raise NotImplementedError
+        return len(self.incremental_excess_mm) * self.timestep_min
 
 
 def potential_retention_mm(cn: float) -> float:
@@ -215,7 +219,12 @@ def potential_retention_mm(cn: float) -> float:
     Raises:
         InvalidParameterError: If ``cn`` is outside :data:`CN_MIN`-:data:`CN_MAX`.
     """
-    raise NotImplementedError
+    if not (CN_MIN <= cn <= CN_MAX):
+        raise InvalidParameterError(
+            "potential_retention_mm: cn must be between {0!r} and {1!r}, "
+            "got {2!r}".format(CN_MIN, CN_MAX, cn)
+        )
+    return S_NUMERATOR_MM / cn - S_OFFSET_MM
 
 
 def curve_number_from_retention(s_mm: float) -> float:
@@ -233,7 +242,12 @@ def curve_number_from_retention(s_mm: float) -> float:
     Raises:
         InvalidParameterError: If ``s_mm`` is negative.
     """
-    raise NotImplementedError
+    if s_mm < 0:
+        raise InvalidParameterError(
+            "curve_number_from_retention: s_mm must be non-negative, "
+            "got {0!r}".format(s_mm)
+        )
+    return S_NUMERATOR_MM / (s_mm + S_OFFSET_MM)
 
 
 def ia_ratio(formulation: IaFormulation) -> float:
@@ -245,7 +259,7 @@ def ia_ratio(formulation: IaFormulation) -> float:
     Returns:
         The dimensionless ratio ``Ia / S`` (0.20 or 0.05).
     """
-    raise NotImplementedError
+    return IA_RATIOS[formulation]
 
 
 def initial_abstraction_mm(
@@ -260,7 +274,7 @@ def initial_abstraction_mm(
     Returns:
         Initial abstraction in millimetres.
     """
-    raise NotImplementedError
+    return ia_ratio(formulation) * s_mm
 
 
 def convert_cn_for_amc(cn_amc_ii: float, amc: AMCCondition) -> float:
@@ -282,7 +296,20 @@ def convert_cn_for_amc(cn_amc_ii: float, amc: AMCCondition) -> float:
     Raises:
         InvalidParameterError: If ``cn_amc_ii`` is outside :data:`CN_MIN`-:data:`CN_MAX`.
     """
-    raise NotImplementedError
+    if not (CN_MIN <= cn_amc_ii <= CN_MAX):
+        raise InvalidParameterError(
+            "convert_cn_for_amc: cn_amc_ii must be between {0!r} and {1!r}, "
+            "got {2!r}".format(CN_MIN, CN_MAX, cn_amc_ii)
+        )
+    if amc == AMCCondition.AMC_II:
+        return cn_amc_ii
+    if amc == AMCCondition.AMC_I:
+        return 4.2 * cn_amc_ii / (10.0 - 0.058 * cn_amc_ii)
+    if amc == AMCCondition.AMC_III:
+        return 23.0 * cn_amc_ii / (10.0 + 0.13 * cn_amc_ii)
+    raise InvalidParameterError(
+        "convert_cn_for_amc: unrecognised amc condition {0!r}".format(amc)
+    )
 
 
 def runoff_depth_mm(
@@ -315,7 +342,47 @@ def runoff_depth_mm(
         InvalidParameterError: If ``rainfall_mm`` is negative or ``cn`` is out
             of range.
     """
-    raise NotImplementedError
+    if rainfall_mm < 0:
+        raise InvalidParameterError(
+            "runoff_depth_mm: rainfall_mm must be non-negative, "
+            "got {0!r}".format(rainfall_mm)
+        )
+    if not (CN_MIN <= cn <= CN_MAX):
+        raise InvalidParameterError(
+            "runoff_depth_mm: cn must be between {0!r} and {1!r}, got "
+            "{2!r}".format(CN_MIN, CN_MAX, cn)
+        )
+
+    cn_used = convert_cn_for_amc(cn, amc) if apply_amc_conversion else cn
+    s_mm = potential_retention_mm(cn_used)
+    ia_mm = initial_abstraction_mm(s_mm, ia_formulation)
+
+    if rainfall_mm > ia_mm:
+        q_mm = (rainfall_mm - ia_mm) ** 2 / (rainfall_mm - ia_mm + s_mm)
+    else:
+        q_mm = 0.0
+
+    result_warnings: List[str] = []
+    if ia_formulation == IaFormulation.REVISED_0_05:
+        result_warnings.append(
+            "runoff_depth_mm: Ia = 0.05S (Woodward et al. 2003) was calibrated "
+            "against a different curve-number population than the standard "
+            "0.2S tables; using a 0.2S-table CN here is not strictly valid and "
+            "will tend to overestimate runoff."
+        )
+
+    return LossResult(
+        rainfall_mm=rainfall_mm,
+        runoff_depth_mm=q_mm,
+        initial_abstraction_mm=ia_mm,
+        potential_retention_mm=s_mm,
+        cn_input=cn,
+        cn_used=cn_used,
+        amc=amc,
+        ia_formulation=ia_formulation,
+        amc_conversion_applied=apply_amc_conversion,
+        warnings=tuple(result_warnings),
+    )
 
 
 def incremental_excess(
@@ -352,7 +419,65 @@ def incremental_excess(
         InvalidParameterError: If ``timestep_min`` is non-positive or ``cn`` is
             out of range.
     """
-    raise NotImplementedError
+    if timestep_min <= 0:
+        raise InvalidParameterError(
+            "incremental_excess: timestep_min must be positive, got "
+            "{0!r}".format(timestep_min)
+        )
+    if len(cumulative_rainfall_mm) == 0:
+        raise InvalidParameterError(
+            "incremental_excess: cumulative_rainfall_mm must not be empty"
+        )
+    for i, value in enumerate(cumulative_rainfall_mm):
+        if value < 0:
+            raise DataFormatError(
+                "incremental_excess: cumulative_rainfall_mm must be "
+                "non-negative; value {0!r} at index {1} is negative".format(
+                    value, i
+                )
+            )
+    for i in range(1, len(cumulative_rainfall_mm)):
+        previous = cumulative_rainfall_mm[i - 1]
+        current = cumulative_rainfall_mm[i]
+        tolerance = 1e-9 * max(abs(previous), abs(current), 1.0)
+        if current < previous - tolerance:
+            raise DataFormatError(
+                "incremental_excess: cumulative_rainfall_mm must be "
+                "non-decreasing; value {0!r} at index {1} is less than the "
+                "preceding value {2!r}".format(current, i, previous)
+            )
+
+    total_rainfall_mm = cumulative_rainfall_mm[-1]
+    loss = runoff_depth_mm(
+        total_rainfall_mm, cn, ia_formulation, amc, apply_amc_conversion
+    )
+    s_mm = loss.potential_retention_mm
+    ia_mm = loss.initial_abstraction_mm
+
+    cumulative_excess: List[float] = []
+    for p in cumulative_rainfall_mm:
+        if p > ia_mm:
+            cumulative_excess.append((p - ia_mm) ** 2 / (p - ia_mm + s_mm))
+        else:
+            cumulative_excess.append(0.0)
+
+    incremental_rainfall: List[float] = [cumulative_rainfall_mm[0]]
+    incremental_excess_values: List[float] = [cumulative_excess[0]]
+    for i in range(1, len(cumulative_rainfall_mm)):
+        incremental_rainfall.append(
+            cumulative_rainfall_mm[i] - cumulative_rainfall_mm[i - 1]
+        )
+        incremental_excess_values.append(
+            cumulative_excess[i] - cumulative_excess[i - 1]
+        )
+
+    return ExcessRainfall(
+        timestep_min=timestep_min,
+        incremental_rainfall_mm=tuple(incremental_rainfall),
+        incremental_excess_mm=tuple(incremental_excess_values),
+        cumulative_excess_mm=tuple(cumulative_excess),
+        loss=loss,
+    )
 
 
 def composite_curve_number(
@@ -374,4 +499,20 @@ def composite_curve_number(
         InvalidParameterError: If the sequences differ in length, are empty, or
             the total area is not positive.
     """
-    raise NotImplementedError
+    if len(curve_numbers) != len(areas_m2):
+        raise InvalidParameterError(
+            "composite_curve_number: curve_numbers and areas_m2 must be the "
+            "same length ({0} vs {1})".format(len(curve_numbers), len(areas_m2))
+        )
+    if len(curve_numbers) == 0:
+        raise InvalidParameterError(
+            "composite_curve_number: curve_numbers must not be empty"
+        )
+    total_area = sum(areas_m2)
+    if total_area <= 0:
+        raise InvalidParameterError(
+            "composite_curve_number: total area must be positive, got "
+            "{0!r}".format(total_area)
+        )
+    weighted_sum = sum(cn * area for cn, area in zip(curve_numbers, areas_m2))
+    return weighted_sum / total_area

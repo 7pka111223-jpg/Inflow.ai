@@ -39,6 +39,21 @@ CFS_PER_CUMECS = 35.31466672148859
 a cited imperial worked example into SI for comparison, never inside the
 implementation itself."""
 
+# ---------------------------------------------------------------------------
+# Validation-case reference values -- see tests/conftest.py.
+# ---------------------------------------------------------------------------
+
+_EXPECTED_RATIONAL_CONSTANT = (10_000.0 * 0.001) / 3600.0
+_EXPECTED_DOWNTOWN_PUBLISHED_FORMULA_CFS = 0.85 * 5.1 * (35_400.0 / 43_560.0)
+_EXPECTED_DOWNTOWN_PUBLISHED_FORMULA_CUMECS = (
+    _EXPECTED_DOWNTOWN_PUBLISHED_FORMULA_CFS / CFS_PER_CUMECS
+)
+_EXPECTED_DOWNTOWN_EXACT_SI_CUMECS = 0.85 * (5.1 * 0.0254 / 3600.0) * (35_400.0 * 0.09290304)
+_EXPECTED_RATIONAL_ROUND_NUMBERS_CUMECS = 1.39
+_EXPECTED_MODIFIED_RATIONAL_VOLUME_ALGEBRA_M3 = 1800.0
+_EXPECTED_MODIFIED_RATIONAL_VOLUME_TRIANGLE_M3 = 1800.0
+_EXPECTED_MODIFIED_RATIONAL_CIAD_VOLUME_M3 = 540.0
+
 
 def _make_idf() -> TabulatedIDF:
     """A small, made-up but internally consistent IDF table for structural
@@ -61,7 +76,15 @@ def _make_idf() -> TabulatedIDF:
 # ---------------------------------------------------------------------------
 
 
-def test_rational_metric_constant_matches_first_principles_derivation():
+@pytest.mark.validation_case(
+    method="Rational Method Metric Constant",
+    kind="analytic",
+    source="First-principles SI derivation: Q(m3/s) = C * i(mm/hr) * A(ha) requires "
+    "constant = 10,000 m2/ha * 0.001 m/mm / 3600 s/hr",
+    expected=_EXPECTED_RATIONAL_CONSTANT,
+    tolerance="rel 0.05% (constant is a 3-sig-fig rounding of the derived value)",
+)
+def test_rational_metric_constant_matches_first_principles_derivation(record_validation):
     """Analytic check, derived independently of the module's own comment.
 
     ``Q = C * i * A`` with ``i`` in mm/hr and ``A`` in ha must come out in
@@ -78,9 +101,11 @@ def test_rational_metric_constant_matches_first_principles_derivation():
     transposed digit or a centimetre/millimetre mixup of the kind task 1.4
     caught in the SCS peak constant).
     """
-    derived = (10_000.0 * 0.001) / 3600.0
-    assert derived == pytest.approx(1.0 / 360.0, rel=1e-12)
-    assert rational.RATIONAL_METRIC_CONSTANT == pytest.approx(derived, rel=0.0008)
+    record_validation(rational.RATIONAL_METRIC_CONSTANT)
+    assert _EXPECTED_RATIONAL_CONSTANT == pytest.approx(1.0 / 360.0, rel=1e-12)
+    assert rational.RATIONAL_METRIC_CONSTANT == pytest.approx(
+        _EXPECTED_RATIONAL_CONSTANT, rel=0.0008
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +113,22 @@ def test_rational_metric_constant_matches_first_principles_derivation():
 # ---------------------------------------------------------------------------
 
 
-def test_rational_peak_flow_cumecs_published_example_downtown_business_area():
+@pytest.mark.validation_case(
+    method="Rational Method Peak Flow (Q=CiA)",
+    kind="published",
+    source="Atlanta Regional Commission, Georgia Stormwater Management Manual "
+    "Volume 2, Chapter 3: Stormwater Hydrology, downtown-business-area worked "
+    "example (C=0.85, i=5.1 in/hr, A=35,400 ft2, q=3.52 cfs); recovered via "
+    "web search, not direct access to the source PDF",
+    expected=_EXPECTED_DOWNTOWN_PUBLISHED_FORMULA_CUMECS,
+    tolerance="1% relative",
+    note="The ~0.9% residual is dominated by the source's own classical "
+    "imperial approximation (1 acre*in/hr ~= 1 cfs, actually 1.008 cfs), not "
+    "by this implementation; see test_rational_peak_flow_cumecs_matches_"
+    "exact_si_unit_conversion for the same inputs with that approximation "
+    "removed.",
+)
+def test_rational_peak_flow_cumecs_published_example_downtown_business_area(record_validation):
     """Source: Atlanta Regional Commission, Georgia Stormwater Management
     Manual Volume 2, "Chapter 3: Stormwater Hydrology"
     (documents.atlantaregional.com/natural-resources/gsm/gsm-comments/
@@ -127,14 +167,21 @@ def test_rational_peak_flow_cumecs_published_example_downtown_business_area():
     result = rational.rational_peak_flow_cumecs(
         runoff_coefficient, intensity_mm_per_hr, area_ha
     )
+    record_validation(result)
 
-    published_formula_cfs = 0.85 * 5.1 * (35_400.0 / 43_560.0)  # = 3.522934...
-    published_formula_cumecs = published_formula_cfs / CFS_PER_CUMECS
-
-    assert result == pytest.approx(published_formula_cumecs, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_DOWNTOWN_PUBLISHED_FORMULA_CUMECS, rel=0.01)
 
 
-def test_rational_peak_flow_cumecs_matches_exact_si_unit_conversion():
+@pytest.mark.validation_case(
+    method="Rational Method Peak Flow (Q=CiA)",
+    kind="analytic",
+    source="Metric Rational formula Q = C*i*A evaluated in exact SI units, same "
+    "inputs as the Georgia Stormwater Management Manual downtown example but "
+    "with the imperial acre-in/hr-vs-cfs approximation removed",
+    expected=_EXPECTED_DOWNTOWN_EXACT_SI_CUMECS,
+    tolerance="0.2% relative",
+)
+def test_rational_peak_flow_cumecs_matches_exact_si_unit_conversion(record_validation):
     """Analytic check with the imperial-formula approximation removed.
 
     Same inputs as the published example above (C = 0.85, i = 5.1 in/hr,
@@ -157,12 +204,19 @@ def test_rational_peak_flow_cumecs_matches_exact_si_unit_conversion():
     result = rational.rational_peak_flow_cumecs(
         runoff_coefficient, intensity_mm_per_hr, area_ha
     )
+    record_validation(result)
 
-    exact_si = runoff_coefficient * (5.1 * 0.0254 / 3600.0) * area_m2
-    assert result == pytest.approx(exact_si, rel=0.002)
+    assert result == pytest.approx(_EXPECTED_DOWNTOWN_EXACT_SI_CUMECS, rel=0.002)
 
 
-def test_rational_peak_flow_cumecs_analytic_round_numbers():
+@pytest.mark.validation_case(
+    method="Rational Method Peak Flow (Q=CiA)",
+    kind="analytic",
+    source="Metric Rational formula Q = 0.00278*C*i*A, round test inputs",
+    expected=_EXPECTED_RATIONAL_ROUND_NUMBERS_CUMECS,
+    tolerance="rel 1e-9 (exact arithmetic against the module's own rounded constant)",
+)
+def test_rational_peak_flow_cumecs_analytic_round_numbers(record_validation):
     """Analytic check, round numbers: C=0.5, i=100 mm/hr, A=10 ha.
 
     Expected = 0.00278 * 0.5 * 100 * 10 = 1.39 m3/s exactly (using the
@@ -170,7 +224,8 @@ def test_rational_peak_flow_cumecs_analytic_round_numbers():
     formula's wiring, not a unit-conversion check).
     """
     result = rational.rational_peak_flow_cumecs(0.5, 100.0, 10.0)
-    assert result == pytest.approx(1.39, rel=1e-9)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_RATIONAL_ROUND_NUMBERS_CUMECS, rel=1e-9)
 
 
 def test_rational_peak_flow_cumecs_rejects_c_outside_0_1():
@@ -440,7 +495,14 @@ def test_modified_rational_hydrograph_catchment_and_return_period_stamped():
 # ---------------------------------------------------------------------------
 
 
-def test_modified_rational_volume_m3_analytic_algebra_check():
+@pytest.mark.validation_case(
+    method="Modified Rational Hydrograph Volume",
+    kind="analytic",
+    source="Modified Rational trapezoid geometry: volume = Qp * D (module docstring derivation)",
+    expected=_EXPECTED_MODIFIED_RATIONAL_VOLUME_ALGEBRA_M3,
+    tolerance="rel 1e-9 (exact arithmetic)",
+)
+def test_modified_rational_volume_m3_analytic_algebra_check(record_validation):
     """Analytic check derived by hand (also reproduced in the module's own
     comment): the trapezoid's two half-triangles (rise, recession) together
     supply exactly one Tc's worth of the "missing" plateau, so area collapses
@@ -449,10 +511,18 @@ def test_modified_rational_volume_m3_analytic_algebra_check():
     Qp=2 m3/s, Tc=5 min, D=15 min -> expected = 2 * 15 * 60 = 1800 m3.
     """
     volume = rational.modified_rational_volume_m3(2.0, 5.0, 15.0)
-    assert volume == pytest.approx(1800.0, rel=1e-9)
+    record_validation(volume)
+    assert volume == pytest.approx(_EXPECTED_MODIFIED_RATIONAL_VOLUME_ALGEBRA_M3, rel=1e-9)
 
 
-def test_modified_rational_volume_m3_triangle_case():
+@pytest.mark.validation_case(
+    method="Modified Rational Hydrograph Volume",
+    kind="analytic",
+    source="Triangle geometry (D=Tc case): area = 0.5 * base(2*Tc) * height(Qp)",
+    expected=_EXPECTED_MODIFIED_RATIONAL_VOLUME_TRIANGLE_M3,
+    tolerance="rel 1e-9 (exact arithmetic)",
+)
+def test_modified_rational_volume_m3_triangle_case(record_validation):
     """Analytic check: D == Tc, triangle of base 2*Tc and height Qp.
     Geometric area = 0.5 * base * height = 0.5 * (2*Tc_s) * Qp = Qp * Tc_s.
     Since D = Tc here, Qp * D_s == Qp * Tc_s, matching
@@ -461,7 +531,8 @@ def test_modified_rational_volume_m3_triangle_case():
     0.5*(2*600)*3 = 1800 m3.
     """
     volume = rational.modified_rational_volume_m3(3.0, 10.0, 10.0)
-    assert volume == pytest.approx(1800.0, rel=1e-9)
+    record_validation(volume)
+    assert volume == pytest.approx(_EXPECTED_MODIFIED_RATIONAL_VOLUME_TRIANGLE_M3, rel=1e-9)
     assert volume == pytest.approx(0.5 * (2 * 10.0 * 60.0) * 3.0, rel=1e-9)
 
 
@@ -491,7 +562,16 @@ def test_modified_rational_hydrograph_volume_matches_analytic_volume():
     assert hydrograph.volume_m3 == pytest.approx(expected_volume, rel=0.01)
 
 
-def test_modified_rational_volume_equals_c_i_a_d_in_consistent_si_units():
+@pytest.mark.validation_case(
+    method="Modified Rational Hydrograph Volume",
+    kind="analytic",
+    source="C*i*A*D in consistent SI units, cross-checked against the Rational "
+    "peak flow formula and the trapezoid volume formula",
+    expected=_EXPECTED_MODIFIED_RATIONAL_CIAD_VOLUME_M3,
+    tolerance="rel 1e-6 (exact arithmetic) for the C*i*A*D figure; rel 1% for "
+    "the hydrograph's numerical volume against it",
+)
+def test_modified_rational_volume_equals_c_i_a_d_in_consistent_si_units(record_validation):
     """Acceptance test: the trapezoid's volume equals C * i * A * D within 1%,
     with every quantity expressed in consistent SI units (i in m/s, A in m2,
     D in s) rather than the Rational method's conventional mixed units.
@@ -517,8 +597,9 @@ def test_modified_rational_volume_equals_c_i_a_d_in_consistent_si_units():
     area_m2 = area_ha * 10_000.0
     duration_s = tc_minutes * 60.0  # D = Tc, the peak-flow default
     expected_volume = runoff_coefficient * intensity_m_per_s * area_m2 * duration_s
+    record_validation(expected_volume)
 
-    assert expected_volume == pytest.approx(540.0, rel=1e-6)
+    assert expected_volume == pytest.approx(_EXPECTED_MODIFIED_RATIONAL_CIAD_VOLUME_M3, rel=1e-6)
     assert computed_volume == pytest.approx(expected_volume, rel=0.01)
 
     # Cross-check against the closed-form volume too.

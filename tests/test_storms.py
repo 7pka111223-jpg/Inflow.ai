@@ -45,6 +45,12 @@ from qdrainage.hydrology.errors import (
 )
 
 # ---------------------------------------------------------------------------
+# Validation-case reference values -- see tests/conftest.py.
+# ---------------------------------------------------------------------------
+
+_EXPECTED_UNIFORM_PROFILE_FRACTION = 1.0 / 6.0
+
+# ---------------------------------------------------------------------------
 # Fixtures: synthetic IDF tables with exact, hand-computable block depths
 # ---------------------------------------------------------------------------
 
@@ -298,16 +304,24 @@ def test_scs_type_curve_profile_default_24h_has_48_half_hour_steps():
 # ---------------------------------------------------------------------------
 
 
-def test_uniform_profile_analytic_check():
+@pytest.mark.validation_case(
+    method="Uniform Storm Profile",
+    kind="analytic",
+    source="Definitional: block fraction = timestep / duration",
+    expected=_EXPECTED_UNIFORM_PROFILE_FRACTION,
+    tolerance="abs 1e-9 (exact arithmetic)",
+)
+def test_uniform_profile_analytic_check(record_validation):
     """Analytic check: every fraction equals timestep/duration exactly.
 
     duration=90 min, timestep=15 min -> 6 blocks, each fraction = 15/90 =
     1/6.
     """
     profile = storms.uniform_profile(90.0, 15.0)
+    record_validation(profile.fractions[0])
     assert profile.n_steps == 6
     for fraction in profile.fractions:
-        assert fraction == pytest.approx(1.0 / 6.0)
+        assert fraction == pytest.approx(_EXPECTED_UNIFORM_PROFILE_FRACTION)
     assert profile.hyetograph_mm_per_hr(60.0) == pytest.approx((40.0,) * 6)
 
 

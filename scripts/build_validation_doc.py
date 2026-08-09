@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Regenerate ``docs/validation.md`` from the pytest suite.
+
+Runs ``pytest tests/`` in a subprocess with the ``QDRAINAGE_VALIDATION_OUTPUT``
+environment variable pointed at a temporary file. ``tests/conftest.py``
+collects every test decorated with ``@pytest.mark.validation_case(...)`` and,
+at session end, writes that collection as JSON to the path named by that
+variable. This script reads the JSON, groups the records by method, and
+renders ``docs/validation.md`` as a set of Markdown tables.
+
+The whole test suite must pass for the document to be generated -- a
+validation document built from a suite with failing tests would not be
+trustworthy, so a nonzero pytest exit code aborts generation.
+
+Determinism: no timestamp, hostname, duration, or other run-varying data is
+written. Every list is sorted before rendering, and every float is formatted
+with a fixed-precision format string, so re-running this script on the same
+source tree reproduces ``docs/validation.md`` byte-for-byte. That is also
+what lets CI catch drift with a plain ``git diff --exit-code``.
+
+Usage::
+
+    python scripts/build_validation_doc.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUTPUT_PATH = REPO_ROOT / "docs" / "validation.md"
+ENV_VAR = "QDRAINAGE_VALIDATION_OUTPUT"
+
+# The exact caveat this document must stay consistent with -- see the header
+# comment of qdrainage/resources/scs_24hr_distributions.csv. Quoted rather
+# than paraphrased so the two documents cannot silently drift apart.
+_SCS_CSV_PATH = "qdrainage/resources/scs_24hr_distributions.csv"
+_SCS_CSV_CAVEAT = (
+    "**The shipped SCS 24-hour distribution ordinates in "
+    "`" + _SCS_CSV_PATH + "` are an unverified reconstruction, not a "
+    "transcription of TR-55 Appendix B.** Every NRCS host was unreachable "
+    "from the build environment, so those curves were reconstructed from "
+    "the general shape and well-known reference points of the published "
+    "distributions rather than transcribed digit-for-digit; Type II carries "
+    "the highest confidence of the four, Type I/IA/III are lower-confidence "
+    "reconstructions of the correct qualitative shape. This is a known "
+    "release blocker recorded against task 6.6. No validation case in this "
+    "document relies on those ordinates as a published reference value."
+)
+
+
+def _run_pytest_and_collect() -> list:
+    fd, output_path = tempfile.mkstemp(prefix="qdrainage-validation-", suffix=".json")
+    os.close(fd)
+    try:
+        env = dict(os.environ)
+        env[ENV_VAR] = output_path
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "tests/", "-q"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            sys.stderr.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            raise SystemExit(
+                "pytest did not pass -- refusing to generate a validation "
+                "document from a failing test suite (exit code {0})".format(
+                    result.returncode
+                )
+            )
+        with open(output_path, "r", encoding="utf-8") as handle:
+            records = json.load(handle)
+    finally:
+        try:
+            os.remove(output_path)
+        except OSError:
+            pass
+    return records
+
+
+def _fmt_float(value: float) -> str:
+    return "{0:.6g}".format(value)
+
+
+def _fmt_value(value) -> str:
+    if isinstance(value, list):
+        return "(" + ", ".join(_fmt_float(v) for v in value) + ")"
+    return _fmt_float(value)
+
+
+def _deviation(expected, computed) -> str:
+    if computed is None:
+        return "n/a"
+    if isinstance(expected, list):
+        diffs = [abs(c - e) for e, c in zip(expected, computed)]
+        return "max abs diff {0}".format(_fmt_float(max(diffs)) if diffs else "0")
+    if expected != 0:
+        return "{0:.4f}%".format(abs(computed - expected) / abs(expected) * 100.0)
+    return "abs diff {0}".format(_fmt_float(abs(computed - expected)))
+
+
+def _escape(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+def _render(records: list) -> str:
+    for record in records:
+        if record["computed"] is None:
+            raise RuntimeError(
+                "validation_case test {0} did not call record_validation()".format(
+                    record["nodeid"]
+                )
+            )
+
+    n_published = sum(1 for r in records if r["kind"] == "published")
+    n_analytic = sum(1 for r in records if r["kind"] == "analytic")
+
+    methods = sorted(set(r["method"] for r in records))
+
+    lines = []
+    lines.append("# QDrainage Hydrology Validation")
+    lines.append("")
+    lines.append(
+        "Generated by `scripts/build_validation_doc.py` from the pytest suite "
+        "under `tests/`. Do not edit by hand -- re-run the generator instead; "
+        "CI regenerates and diffs this file to catch drift."
+    )
+    lines.append("")
+    lines.append(
+        "This document lists {0} validation case(s): {1} **published** and "
+        "{2} **analytic**. A *published* case reproduces a named "
+        "publication's own worked example, numbers and all -- this is the "
+        "credibility argument for the tool. An *analytic* case was derived "
+        "by hand from the published *formula*, independently of this "
+        "implementation, but is not itself traceable to a printed worked "
+        "example: it catches transcription and arithmetic errors, but "
+        "cannot by itself catch a formula that was transcribed wrongly in "
+        "the first place. A reader deciding whether to trust a given method "
+        "should weight the published rows more heavily than the analytic "
+        "ones.".format(len(records), n_published, n_analytic)
+    )
+    lines.append("")
+    lines.append(_SCS_CSV_CAVEAT)
+    lines.append("")
+
+    for method in methods:
+        method_records = [r for r in records if r["method"] == method]
+        method_records.sort(
+            key=lambda r: (0 if r["kind"] == "published" else 1, r["source"], r["nodeid"])
+        )
+
+        lines.append("## {0}".format(method))
+        lines.append("")
+        lines.append("| Kind | Source | Expected | Computed | Deviation | Tolerance | Test | Note |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        for record in method_records:
+            lines.append(
+                "| {kind} | {source} | {expected} | {computed} | {deviation} | "
+                "{tolerance} | `{nodeid}` | {note} |".format(
+                    kind=record["kind"],
+                    source=_escape(record["source"]),
+                    expected=_fmt_value(record["expected"]),
+                    computed=_fmt_value(record["computed"]),
+                    deviation=_deviation(record["expected"], record["computed"]),
+                    tolerance=_escape(record["tolerance"]),
+                    nodeid=record["nodeid"],
+                    note=_escape(record["note"]) if record["note"] else "",
+                )
+            )
+        lines.append("")
+
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def main() -> None:
+    records = _run_pytest_and_collect()
+    records.sort(key=lambda r: r["nodeid"])
+    document = _render(records)
+    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT_PATH.write_text(document, encoding="utf-8")
+    print("Wrote {0} ({1} validation case(s)).".format(OUTPUT_PATH, len(records)))
+
+
+if __name__ == "__main__":
+    main()

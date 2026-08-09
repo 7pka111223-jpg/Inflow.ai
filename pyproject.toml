@@ -14,3 +14,6 @@ license = {text = "GPL-2.0-or-later"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "validation_case(method, kind, source, expected, tolerance, note=None): mark a test whose expected value is a published worked example (kind=\"published\") or an independently hand-derived formula check (kind=\"analytic\"), extracted into docs/validation.md by scripts/build_validation_doc.py.",
+]

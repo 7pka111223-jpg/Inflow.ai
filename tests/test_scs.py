@@ -40,17 +40,42 @@ from qdrainage.hydrology.errors import InvalidParameterError
 from qdrainage.hydrology.hydrographs import HydrographBasis
 
 # ---------------------------------------------------------------------------
+# Validation-case reference values -- see tests/conftest.py.
+# ---------------------------------------------------------------------------
+
+_EXPECTED_METRIC_PEAK_CONSTANT_484 = 5.0 / 24.0
+_EXPECTED_TIMESTEP_MIN = 5.0
+_EXPECTED_TIME_TO_PEAK_HOURS = 0.5
+_EXPECTED_PEAK_DISCHARGE_CUMECS = (5.0 / 24.0) * 2.5 * 25.0 / 0.5
+_EXPECTED_UH_AREA_4_OVER_3 = 4.0 / 3.0
+_EXPECTED_UH_SPEC_TIME_TO_PEAK_HR = 29.5 / 60.0
+_EXPECTED_NEH4_UH_T_OVER_TP = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0)
+_EXPECTED_NEH4_UH_Q_OVER_QP = (0.000, 0.470, 1.000, 0.680, 0.280, 0.055, 0.000)
+
+# ---------------------------------------------------------------------------
 # Metric peak constant
 # ---------------------------------------------------------------------------
 
 
-def test_metric_peak_constant_484_is_5_over_24():
+@pytest.mark.validation_case(
+    method="SCS Unit Hydrograph Peak Constant (PRF 484)",
+    kind="analytic",
+    source="SCS/NRCS NEH-4 curvilinear UH, Tb=(8/3)Tp with Q in millimetres",
+    expected=_EXPECTED_METRIC_PEAK_CONSTANT_484,
+    tolerance="rel 1e-9 (exact arithmetic)",
+    note="This module corrects the commonly misquoted metric constant "
+    "\"2.08\" (which is the same physical constant with Q in centimetres) "
+    "to 5/24 for Q in millimetres, this package's SI-internal depth unit.",
+)
+def test_metric_peak_constant_484_is_5_over_24(record_validation):
     """Analytic check: derived from Tb=(8/3)Tp with Q in millimetres.
 
     qp = 2V/Tb, V(m3) = 1000*A(km2)*Q(mm), Tb(s) = (8/3)*Tp(hr)*3600
        => constant = 2*1000 / ((8/3)*3600) = 2000/9600 = 5/24 = 0.208333...
     """
-    assert scs.metric_peak_constant(484.0) == pytest.approx(5.0 / 24.0, rel=1e-9)
+    result = scs.metric_peak_constant(484.0)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_METRIC_PEAK_CONSTANT_484, rel=1e-9)
     assert scs.metric_peak_constant() == pytest.approx(0.208333, rel=1e-4)
 
 
@@ -82,16 +107,25 @@ def test_select_timestep_min_auto_never_exceeds_fraction_of_tc():
         assert d_min > 0.0
 
 
-def test_select_timestep_min_analytic_check_round_number():
+@pytest.mark.validation_case(
+    method="SCS Unit Hydrograph Timestep Selection",
+    kind="analytic",
+    source="Auto-selection rule (module docstring): D <= 0.133*Tc, largest "
+    "convenient value not exceeding the raw limit",
+    expected=_EXPECTED_TIMESTEP_MIN,
+    tolerance="exact",
+)
+def test_select_timestep_min_analytic_check_round_number(record_validation):
     """Tc=45 min, fraction=0.133 -> raw D = 5.985 min; rounds down to 5.0 min
     (the largest convenient value not exceeding the raw limit). Analytic
     check against the auto-selection rule as specified (round down, never
     up)."""
     d_min, overridden = scs.select_timestep_min(45.0)
+    record_validation(d_min)
     raw = scs.DEFAULT_TIMESTEP_FRACTION * 45.0
     assert raw == pytest.approx(5.985)
     assert d_min <= raw
-    assert d_min == pytest.approx(5.0)
+    assert d_min == pytest.approx(_EXPECTED_TIMESTEP_MIN)
     assert overridden is False
 
 
@@ -123,13 +157,21 @@ def test_select_timestep_min_rejects_nonpositive_override():
 # ---------------------------------------------------------------------------
 
 
-def test_time_to_peak_hours_analytic_check():
+@pytest.mark.validation_case(
+    method="SCS Unit Hydrograph Time to Peak",
+    kind="analytic",
+    source="SCS/NRCS NEH-4, Tp = D/2 + 0.6*Tc",
+    expected=_EXPECTED_TIME_TO_PEAK_HOURS,
+    tolerance="rel 1e-9 (exact arithmetic)",
+)
+def test_time_to_peak_hours_analytic_check(record_validation):
     """Tp = D/2 + 0.6*Tc. D=6 min, Tc=45 min.
 
     Tp = 6/2 + 0.6*45 = 3 + 27 = 30 min = 0.5 hr. Tolerance: exact.
     """
     result = scs.time_to_peak_hours(6.0, 45.0)
-    assert result == pytest.approx(0.5, rel=1e-9)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_TIME_TO_PEAK_HOURS, rel=1e-9)
 
 
 def test_time_to_peak_hours_rejects_nonpositive_inputs():
@@ -144,15 +186,22 @@ def test_time_to_peak_hours_rejects_nonpositive_inputs():
 # ---------------------------------------------------------------------------
 
 
-def test_peak_discharge_cumecs_analytic_check_prf_484():
+@pytest.mark.validation_case(
+    method="SCS Unit Hydrograph Peak Discharge",
+    kind="analytic",
+    source="SCS/NRCS NEH-4 metric peak equation, qp = (5/24) A(km2) Q(mm) / Tp(hr)",
+    expected=_EXPECTED_PEAK_DISCHARGE_CUMECS,
+    tolerance="rel 1e-9 (exact arithmetic)",
+)
+def test_peak_discharge_cumecs_analytic_check_prf_484(record_validation):
     """qp = (5/24) * A(km2) * Q(mm) / Tp(hr). A=2.5 km2, Q=25 mm, Tp=0.5 hr.
 
     Analytic check (derived from the corrected metric constant, see module
     docstring): qp = (5/24) * 2.5 * 25 / 0.5 = (5/24)*125 = 26.041666... m3/s.
     """
     result = scs.peak_discharge_cumecs(2.5, 25.0, 0.5)
-    expected = (5.0 / 24.0) * 2.5 * 25.0 / 0.5
-    assert result == pytest.approx(expected, rel=1e-9)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_PEAK_DISCHARGE_CUMECS, rel=1e-9)
     assert result == pytest.approx(26.0417, rel=1e-3)
 
 
@@ -176,7 +225,17 @@ def test_peak_discharge_cumecs_rejects_nonpositive_inputs():
 # ---------------------------------------------------------------------------
 
 
-def test_dimensionless_unit_hydrograph_matches_neh4_table():
+@pytest.mark.validation_case(
+    method="SCS Dimensionless Unit Hydrograph (NEH-4)",
+    kind="published",
+    source="SCS/NRCS National Engineering Handbook, Part 630, Chapter 16 (NEH-4), "
+    "curvilinear dimensionless unit hydrograph at PRF 484, as tabulated in "
+    "Chow, Maidment & Mays, Applied Hydrology, Table 7-8, at t/Tp = "
+    "0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0",
+    expected=_EXPECTED_NEH4_UH_Q_OVER_QP,
+    tolerance="abs 1e-9 (values transcribed directly)",
+)
+def test_dimensionless_unit_hydrograph_matches_neh4_table(record_validation):
     """Published worked example: SCS/NRCS NEH-4 curvilinear dimensionless
     unit hydrograph, PRF 484 -- the standard tabulation reproduced in
     hydrology references (Chow/Maidment/Mays *Applied Hydrology* Table 7-8
@@ -184,16 +243,9 @@ def test_dimensionless_unit_hydrograph_matches_neh4_table():
     (these are the source values transcribed directly)."""
     t_over_tp, q_over_qp = scs.dimensionless_unit_hydrograph(484.0)
 
-    published = {
-        0.0: 0.000,
-        0.5: 0.470,
-        1.0: 1.000,
-        1.5: 0.680,
-        2.0: 0.280,
-        3.0: 0.055,
-        5.0: 0.000,
-    }
+    published = dict(zip(_EXPECTED_NEH4_UH_T_OVER_TP, _EXPECTED_NEH4_UH_Q_OVER_QP))
     table = dict(zip(t_over_tp, q_over_qp))
+    record_validation(tuple(table[x] for x in _EXPECTED_NEH4_UH_T_OVER_TP))
     for x, y in published.items():
         assert table[x] == pytest.approx(y, abs=1e-9)
 
@@ -204,7 +256,16 @@ def test_dimensionless_unit_hydrograph_matches_neh4_table():
     assert t_over_tp[peak_index] == pytest.approx(1.0)
 
 
-def test_dimensionless_unit_hydrograph_table_area_matches_analytic_4_over_3():
+@pytest.mark.validation_case(
+    method="SCS Dimensionless Unit Hydrograph (NEH-4)",
+    kind="analytic",
+    source="Derived from Tb=(8/3)Tp: area under the dimensionless UH must equal 4/3",
+    expected=_EXPECTED_UH_AREA_4_OVER_3,
+    tolerance="1% relative (trapezoidal discretisation error)",
+    note="Not itself a published number -- a consistency check between the "
+    "published table and the peak-constant derivation.",
+)
+def test_dimensionless_unit_hydrograph_table_area_matches_analytic_4_over_3(record_validation):
     """Trapezoidal-integrating the published PRF-484 ordinates should recover
     the analytic area 4/3 implied by Tb=(8/3)Tp, within discretisation error.
 
@@ -217,7 +278,8 @@ def test_dimensionless_unit_hydrograph_table_area_matches_analytic_4_over_3():
         0.5 * (q_over_qp[i] + q_over_qp[i + 1]) * (t_over_tp[i + 1] - t_over_tp[i])
         for i in range(len(t_over_tp) - 1)
     )
-    assert area == pytest.approx(4.0 / 3.0, rel=0.01)
+    record_validation(area)
+    assert area == pytest.approx(_EXPECTED_UH_AREA_4_OVER_3, rel=0.01)
 
 
 def test_dimensionless_unit_hydrograph_other_prf_peaks_at_one_one():
@@ -254,7 +316,15 @@ def test_dimensionless_unit_hydrograph_rejects_nonpositive_prf():
 # ---------------------------------------------------------------------------
 
 
-def test_unit_hydrograph_spec_analytic_check():
+@pytest.mark.validation_case(
+    method="SCS Unit Hydrograph Spec (D, Tp, qp)",
+    kind="analytic",
+    source="Chained SCS/NRCS NEH-4 formulas: timestep selection, Tp = D/2 + 0.6*Tc, "
+    "qp = (5/24) A Q / Tp",
+    expected=_EXPECTED_UH_SPEC_TIME_TO_PEAK_HR,
+    tolerance="rel 1e-9 (exact arithmetic)",
+)
+def test_unit_hydrograph_spec_analytic_check(record_validation):
     """area=2.5 km2, tc=45 min. Analytic check chaining the formulas above.
 
     D auto-selects to 5.0 min (see test_select_timestep_min_analytic_check),
@@ -263,10 +333,11 @@ def test_unit_hydrograph_spec_analytic_check():
     """
     area_m2 = 2.5 * units.M2_PER_KM2
     spec = scs.unit_hydrograph_spec(area_m2, 45.0)
+    record_validation(spec.time_to_peak_hr)
 
     assert spec.timestep_min == pytest.approx(5.0)
     assert spec.timestep_overridden is False
-    assert spec.time_to_peak_hr == pytest.approx(29.5 / 60.0, rel=1e-9)
+    assert spec.time_to_peak_hr == pytest.approx(_EXPECTED_UH_SPEC_TIME_TO_PEAK_HR, rel=1e-9)
 
     expected_qp = (5.0 / 24.0) * 2.5 * 1.0 / (29.5 / 60.0)
     assert spec.peak_cumecs_per_mm == pytest.approx(expected_qp, rel=1e-6)

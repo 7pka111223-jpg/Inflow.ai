@@ -28,3 +28,8 @@ jobs:
 
       - name: Run tests
         run: pytest tests/
+
+      - name: Regenerate validation document and check for drift
+        run: |
+          python scripts/build_validation_doc.py
+          git diff --exit-code docs/validation.md

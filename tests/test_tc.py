@@ -31,11 +31,50 @@ from qdrainage.hydrology import tc, units
 from qdrainage.hydrology.errors import InsufficientDataError, InvalidParameterError
 
 # ---------------------------------------------------------------------------
+# Validation-case reference values -- module-level so the @validation_case
+# marker and the test body it decorates share exactly one source of truth
+# for each expected value (see tests/conftest.py). Each constant is the
+# unmodified expression that used to live inside the test it belongs to.
+# ---------------------------------------------------------------------------
+
+_EXPECTED_KIRPICH_MINUTES = 0.0078 * 1000.0 ** 0.77 * 0.01 ** -0.385
+
+_EXPECTED_SCS_LAG_MINUTES = (
+    1000.0 ** 0.8 * ((1000.0 / 80.0 - 10.0) + 1.0) ** 0.7 / (1900.0 * 2.0 ** 0.5)
+) * 60.0
+_EXPECTED_SCS_LAG_TC_MINUTES = 22.468757
+
+_EXPECTED_TR55_SHEET_FLOW_MINUTES = (
+    0.007 * (0.15 * 100.0) ** 0.8 / (3.6 ** 0.5 * 0.01 ** 0.4)
+) * 60.0
+_EXPECTED_TR55_SHALLOW_UNPAVED_M_PER_S = units.ft_per_s_to_m_per_s(16.1345 * 0.01 ** 0.5)
+_EXPECTED_TR55_SHALLOW_PAVED_M_PER_S = units.ft_per_s_to_m_per_s(20.3282 * 0.01 ** 0.5)
+_EXPECTED_TR55_SHALLOW_MINUTES = 1000.0 / (16.1345 * 0.01 ** 0.5) / 60.0
+_EXPECTED_TR55_CHANNEL_M_PER_S = (1.0 / 0.035) * 0.5 ** (2.0 / 3.0) * 0.01 ** 0.5
+_EXPECTED_TR55_CHANNEL_MINUTES = 500.0 / _EXPECTED_TR55_CHANNEL_M_PER_S / 60.0
+_EXPECTED_TR55_TOTAL_MINUTES = 12.189083 + 10.329832 + 4.629920
+
+_EXPECTED_TR55_EX31_SHEET_FLOW_AB_HOURS = 0.30
+_EXPECTED_TR55_EX31_SHALLOW_BC_HOURS = 0.24
+_EXPECTED_TR55_EX31_CHANNEL_CD_HOURS = 0.99
+_EXPECTED_TR55_EX31_TOTAL_TC_HOURS = 1.53
+
+_EXPECTED_M_TO_FT = 3.280839895
+_EXPECTED_FT_TO_M = 0.3048
+
+# ---------------------------------------------------------------------------
 # Kirpich
 # ---------------------------------------------------------------------------
 
 
-def test_kirpich_analytic_check():
+@pytest.mark.validation_case(
+    method="Kirpich Tc",
+    kind="analytic",
+    source="Kirpich (1940), imperial form Tc = 0.0078 L^0.77 S^-0.385 (L in ft, Tc in min)",
+    expected=_EXPECTED_KIRPICH_MINUTES,
+    tolerance="1% relative",
+)
+def test_kirpich_analytic_check(record_validation):
     """Kirpich (1940): Tc = 0.0078 L^0.77 S^-0.385, L in ft, Tc in minutes.
 
     Analytic check (formula: Kirpich 1940, as reproduced in the module
@@ -51,11 +90,10 @@ def test_kirpich_analytic_check():
     length_m = units.ft_to_m(1000.0)
     slope = 0.01
 
-    expected_minutes = 0.0078 * 1000.0 ** 0.77 * 0.01 ** -0.385
-
     result = tc.kirpich_tc_minutes(length_m, slope)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_minutes, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_KIRPICH_MINUTES, rel=0.01)
     assert result == pytest.approx(9.3777, rel=0.01)
 
 
@@ -76,7 +114,15 @@ def test_kirpich_rejects_nonpositive_slope():
 # ---------------------------------------------------------------------------
 
 
-def test_scs_lag_minutes_analytic_check():
+@pytest.mark.validation_case(
+    method="SCS Lag Time",
+    kind="analytic",
+    source="SCS/NRCS National Engineering Handbook, Part 630, Chapter 15 (NEH-4), "
+    "Tlag = L^0.8 (S+1)^0.7 / (1900 Y^0.5), S = 1000/CN - 10",
+    expected=_EXPECTED_SCS_LAG_MINUTES,
+    tolerance="1% relative",
+)
+def test_scs_lag_minutes_analytic_check(record_validation):
     """SCS (NRCS) lag equation, NEH-4:
 
         Tlag = L^0.8 (S + 1)^0.7 / (1900 Y^0.5)   (hours)
@@ -97,19 +143,21 @@ def test_scs_lag_minutes_analytic_check():
     slope = units.percent_to_slope_fraction(2.0)
     cn = 80.0
 
-    potential_retention_in = 1000.0 / cn - 10.0
-    expected_lag_hours = (
-        1000.0 ** 0.8 * (potential_retention_in + 1.0) ** 0.7 / (1900.0 * 2.0 ** 0.5)
-    )
-    expected_lag_minutes = expected_lag_hours * 60.0
-
     result = tc.scs_lag_minutes(length_m, slope, cn)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_lag_minutes, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_SCS_LAG_MINUTES, rel=0.01)
     assert result == pytest.approx(13.4813, rel=0.01)
 
 
-def test_scs_lag_tc_minutes_analytic_check():
+@pytest.mark.validation_case(
+    method="SCS Lag Tc (Tlag / 0.6)",
+    kind="analytic",
+    source="SCS/NRCS NEH-4, Tc = Tlag / 0.6",
+    expected=_EXPECTED_SCS_LAG_TC_MINUTES,
+    tolerance="1% relative",
+)
+def test_scs_lag_tc_minutes_analytic_check(record_validation):
     """Tc = Tlag / 0.6 (NEH-4), same inputs as test_scs_lag_minutes_analytic_check.
 
     Analytic check. Expected: 13.481254 / 0.6 = 22.468757 minutes. Tolerance: 1%.
@@ -118,11 +166,10 @@ def test_scs_lag_tc_minutes_analytic_check():
     slope = units.percent_to_slope_fraction(2.0)
     cn = 80.0
 
-    expected_tc_minutes = 22.468757
-
     result = tc.scs_lag_tc_minutes(length_m, slope, cn)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_tc_minutes, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_SCS_LAG_TC_MINUTES, rel=0.01)
 
 
 def test_scs_lag_rejects_cn_out_of_range():
@@ -144,7 +191,14 @@ def test_scs_lag_rejects_nonpositive_length_or_slope():
 # ---------------------------------------------------------------------------
 
 
-def test_tr55_sheet_flow_analytic_check():
+@pytest.mark.validation_case(
+    method="TR-55 Sheet Flow Travel Time",
+    kind="analytic",
+    source="TR-55, USDA-NRCS, 1986, ch. 3, Tt = 0.007(nL)^0.8 / (P2^0.5 s^0.4)",
+    expected=_EXPECTED_TR55_SHEET_FLOW_MINUTES,
+    tolerance="1% relative",
+)
+def test_tr55_sheet_flow_analytic_check(record_validation):
     """TR-55 sheet flow: Tt = 0.007 (n L)^0.8 / (P2^0.5 s^0.4), L in ft, P2 in in.
 
     Analytic check (formula: TR-55, USDA-NRCS, 1986, chapter 3). Inputs:
@@ -164,12 +218,10 @@ def test_tr55_sheet_flow_analytic_check():
         p2_24h_mm=units.in_to_mm(3.6),
     )
 
-    expected_hours = 0.007 * (0.15 * 100.0) ** 0.8 / (3.6 ** 0.5 * 0.01 ** 0.4)
-    expected_minutes = expected_hours * 60.0
-
     result = tc.tr55_sheet_flow_minutes(segment)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_minutes, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_TR55_SHEET_FLOW_MINUTES, rel=0.01)
     assert result == pytest.approx(12.1891, rel=0.01)
 
 
@@ -215,36 +267,53 @@ def test_tr55_sheet_flow_rejects_nonpositive_inputs():
 # ---------------------------------------------------------------------------
 
 
-def test_tr55_shallow_concentrated_velocity_unpaved_analytic_check():
+@pytest.mark.validation_case(
+    method="TR-55 Shallow Concentrated Velocity (unpaved)",
+    kind="analytic",
+    source="TR-55, USDA-NRCS, 1986, figure 3-1, V = 16.1345 sqrt(slope) ft/s",
+    expected=_EXPECTED_TR55_SHALLOW_UNPAVED_M_PER_S,
+    tolerance="1% relative",
+)
+def test_tr55_shallow_concentrated_velocity_unpaved_analytic_check(record_validation):
     """TR-55 figure 3-1, unpaved: V = 16.1345 * sqrt(slope), ft/s.
 
     Analytic check (formula: TR-55, USDA-NRCS, 1986, figure 3-1). Input:
     slope = 0.01. Expected: V = 16.1345 * sqrt(0.01) = 1.61345 ft/s
     = 0.491821... m/s. Tolerance: 1%.
     """
-    expected_ft_per_s = 16.1345 * 0.01 ** 0.5
-    expected_m_per_s = units.ft_per_s_to_m_per_s(expected_ft_per_s)
-
     result = tc.tr55_shallow_concentrated_velocity_m_per_s(0.01, tc.ShallowFlowSurface.UNPAVED)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_m_per_s, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_TR55_SHALLOW_UNPAVED_M_PER_S, rel=0.01)
 
 
-def test_tr55_shallow_concentrated_velocity_paved_analytic_check():
+@pytest.mark.validation_case(
+    method="TR-55 Shallow Concentrated Velocity (paved)",
+    kind="analytic",
+    source="TR-55, USDA-NRCS, 1986, figure 3-1, V = 20.3282 sqrt(slope) ft/s",
+    expected=_EXPECTED_TR55_SHALLOW_PAVED_M_PER_S,
+    tolerance="1% relative",
+)
+def test_tr55_shallow_concentrated_velocity_paved_analytic_check(record_validation):
     """TR-55 figure 3-1, paved: V = 20.3282 * sqrt(slope), ft/s.
 
     Analytic check. Input: slope = 0.01. Expected: V = 20.3282 * sqrt(0.01)
     = 2.03282 ft/s. Tolerance: 1%.
     """
-    expected_ft_per_s = 20.3282 * 0.01 ** 0.5
-    expected_m_per_s = units.ft_per_s_to_m_per_s(expected_ft_per_s)
-
     result = tc.tr55_shallow_concentrated_velocity_m_per_s(0.01, tc.ShallowFlowSurface.PAVED)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_m_per_s, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_TR55_SHALLOW_PAVED_M_PER_S, rel=0.01)
 
 
-def test_tr55_shallow_concentrated_minutes_analytic_check():
+@pytest.mark.validation_case(
+    method="TR-55 Shallow Concentrated Travel Time",
+    kind="analytic",
+    source="TR-55, USDA-NRCS, 1986, ch. 3, Tt = L / V",
+    expected=_EXPECTED_TR55_SHALLOW_MINUTES,
+    tolerance="1% relative",
+)
+def test_tr55_shallow_concentrated_minutes_analytic_check(record_validation):
     """Travel time Tt = L / V for a shallow-concentrated reach.
 
     Analytic check. Inputs: L = 1000 ft (304.8 m), unpaved, slope = 0.01.
@@ -257,12 +326,10 @@ def test_tr55_shallow_concentrated_minutes_analytic_check():
         surface=tc.ShallowFlowSurface.UNPAVED,
     )
 
-    expected_velocity_ft_per_s = 16.1345 * 0.01 ** 0.5
-    expected_minutes = 1000.0 / expected_velocity_ft_per_s / 60.0
-
     result = tc.tr55_shallow_concentrated_minutes(segment)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_minutes, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_TR55_SHALLOW_MINUTES, rel=0.01)
     assert result == pytest.approx(10.3298, rel=0.01)
 
 
@@ -276,7 +343,14 @@ def test_tr55_shallow_concentrated_velocity_rejects_nonpositive_slope():
 # ---------------------------------------------------------------------------
 
 
-def test_tr55_channel_velocity_analytic_check():
+@pytest.mark.validation_case(
+    method="TR-55 Channel Velocity (Manning, SI)",
+    kind="analytic",
+    source="Manning's equation, SI form, V = (1/n) R^(2/3) s^(1/2)",
+    expected=_EXPECTED_TR55_CHANNEL_M_PER_S,
+    tolerance="1% relative",
+)
+def test_tr55_channel_velocity_analytic_check(record_validation):
     """Manning's equation, SI form: V = (1/n) R^(2/3) s^(1/2), R in metres.
 
     Analytic check (formula: Manning's equation, standard SI form -- no
@@ -287,15 +361,21 @@ def test_tr55_channel_velocity_analytic_check():
 
     Tolerance: 1%.
     """
-    expected_m_per_s = (1.0 / 0.035) * 0.5 ** (2.0 / 3.0) * 0.01 ** 0.5
-
     result = tc.tr55_channel_velocity_m_per_s(0.5, 0.01, 0.035)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_m_per_s, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_TR55_CHANNEL_M_PER_S, rel=0.01)
     assert result == pytest.approx(1.7999, rel=0.01)
 
 
-def test_tr55_channel_flow_minutes_analytic_check():
+@pytest.mark.validation_case(
+    method="TR-55 Channel Travel Time",
+    kind="analytic",
+    source="TR-55, USDA-NRCS, 1986, ch. 3, Tt = L / V (Manning)",
+    expected=_EXPECTED_TR55_CHANNEL_MINUTES,
+    tolerance="1% relative",
+)
+def test_tr55_channel_flow_minutes_analytic_check(record_validation):
     """Travel time Tt = L / V for a channel reach.
 
     Analytic check. Inputs: L = 500 m, R = 0.5 m, slope = 0.01, n = 0.035.
@@ -306,12 +386,10 @@ def test_tr55_channel_flow_minutes_analytic_check():
         length_m=500.0, slope=0.01, mannings_n=0.035, hydraulic_radius_m=0.5
     )
 
-    expected_velocity = (1.0 / 0.035) * 0.5 ** (2.0 / 3.0) * 0.01 ** 0.5
-    expected_minutes = 500.0 / expected_velocity / 60.0
-
     result = tc.tr55_channel_flow_minutes(segment)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_minutes, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_TR55_CHANNEL_MINUTES, rel=0.01)
     assert result == pytest.approx(4.6299, rel=0.01)
 
 
@@ -329,7 +407,14 @@ def test_tr55_channel_velocity_rejects_nonpositive_inputs():
 # ---------------------------------------------------------------------------
 
 
-def test_tr55_tc_minutes_sums_all_segments():
+@pytest.mark.validation_case(
+    method="TR-55 Total Tc (segment sum)",
+    kind="analytic",
+    source="TR-55, USDA-NRCS, 1986, ch. 3, Tc = sum of segment travel times",
+    expected=_EXPECTED_TR55_TOTAL_MINUTES,
+    tolerance="1% relative",
+)
+def test_tr55_tc_minutes_sums_all_segments(record_validation):
     """TR-55 Tc is the sum of every segment's travel time (TR-55 chapter 3).
 
     Analytic check: combines the sheet, shallow-concentrated and channel
@@ -360,11 +445,10 @@ def test_tr55_tc_minutes_sums_all_segments():
         ),
     )
 
-    expected_total_minutes = 12.189083 + 10.329832 + 4.629920
-
     result = tc.tr55_tc_minutes(flow_path)
+    record_validation(result)
 
-    assert result == pytest.approx(expected_total_minutes, rel=0.01)
+    assert result == pytest.approx(_EXPECTED_TR55_TOTAL_MINUTES, rel=0.01)
 
 
 def test_tr55_tc_minutes_rejects_empty_flow_path():
@@ -419,7 +503,19 @@ def test_tr55_flow_path_total_length_m():
 # ---------------------------------------------------------------------------
 
 
-def test_tr55_example_3_1_sheet_flow_segment_ab():
+@pytest.mark.validation_case(
+    method="TR-55 Sheet Flow Travel Time",
+    kind="published",
+    source="USDA-SCS, Technical Release 55 (TR-55), 2nd ed., June 1986, ch. 3, "
+    "Example 3-1, segment AB",
+    expected=_EXPECTED_TR55_EX31_SHEET_FLOW_AB_HOURS,
+    tolerance="abs 0.005 hr (source prints Tt to 2 decimal places)",
+    note="Computed value (0.2959 hr) differs from the published 0.30 hr by "
+    "about 1.37%, fully explained by the source's own two-decimal rounding "
+    "(+/-0.005 hr = +/-1.67% of 0.30 hr); an absolute tolerance is used "
+    "instead of a strict 1% relative one for that reason.",
+)
+def test_tr55_example_3_1_sheet_flow_segment_ab(record_validation):
     """TR-55 (1986) Example 3-1, segment AB (sheet flow). Published Tt = 0.30 hr.
 
     Computed value (0.2959 hr) differs from the published, rounded figure by
@@ -434,13 +530,21 @@ def test_tr55_example_3_1_sheet_flow_segment_ab():
         p2_24h_mm=units.in_to_mm(3.6),
     )
 
-    published_hours = 0.30
     result_hours = tc.tr55_sheet_flow_minutes(segment) / 60.0
+    record_validation(result_hours)
 
-    assert result_hours == pytest.approx(published_hours, abs=0.005)
+    assert result_hours == pytest.approx(_EXPECTED_TR55_EX31_SHEET_FLOW_AB_HOURS, abs=0.005)
 
 
-def test_tr55_example_3_1_shallow_concentrated_segment_bc():
+@pytest.mark.validation_case(
+    method="TR-55 Shallow Concentrated Travel Time",
+    kind="published",
+    source="USDA-SCS, Technical Release 55 (TR-55), 2nd ed., June 1986, ch. 3, "
+    "Example 3-1, segment BC",
+    expected=_EXPECTED_TR55_EX31_SHALLOW_BC_HOURS,
+    tolerance="1% relative",
+)
+def test_tr55_example_3_1_shallow_concentrated_segment_bc(record_validation):
     """TR-55 (1986) Example 3-1, segment BC (shallow concentrated, unpaved).
 
     Published Tt = 0.24 hr. Computed value differs by about 0.43%, within a
@@ -452,13 +556,24 @@ def test_tr55_example_3_1_shallow_concentrated_segment_bc():
         surface=tc.ShallowFlowSurface.UNPAVED,
     )
 
-    published_hours = 0.24
     result_hours = tc.tr55_shallow_concentrated_minutes(segment) / 60.0
+    record_validation(result_hours)
 
-    assert result_hours == pytest.approx(published_hours, rel=0.01)
+    assert result_hours == pytest.approx(_EXPECTED_TR55_EX31_SHALLOW_BC_HOURS, rel=0.01)
 
 
-def test_tr55_example_3_1_channel_segment_cd():
+@pytest.mark.validation_case(
+    method="TR-55 Channel Travel Time",
+    kind="published",
+    source="USDA-SCS, Technical Release 55 (TR-55), 2nd ed., June 1986, ch. 3, "
+    "Example 3-1, segment CD",
+    expected=_EXPECTED_TR55_EX31_CHANNEL_CD_HOURS,
+    tolerance="1% relative",
+    note="The published worksheet uses the imperial Manning form with the "
+    "rounded 1.49 coefficient; this implementation uses the exact SI form "
+    "(mathematically equivalent up to the rounding of 1.49 itself).",
+)
+def test_tr55_example_3_1_channel_segment_cd(record_validation):
     """TR-55 (1986) Example 3-1, segment CD (channel, Manning).
 
     Published Tt = 0.99 hr, from R = area / wetted perimeter = 27 / 28.2 ft.
@@ -477,13 +592,21 @@ def test_tr55_example_3_1_channel_segment_cd():
         hydraulic_radius_m=units.ft_to_m(hydraulic_radius_ft),
     )
 
-    published_hours = 0.99
     result_hours = tc.tr55_channel_flow_minutes(segment) / 60.0
+    record_validation(result_hours)
 
-    assert result_hours == pytest.approx(published_hours, rel=0.01)
+    assert result_hours == pytest.approx(_EXPECTED_TR55_EX31_CHANNEL_CD_HOURS, rel=0.01)
 
 
-def test_tr55_example_3_1_total_tc():
+@pytest.mark.validation_case(
+    method="TR-55 Total Tc (segment sum)",
+    kind="published",
+    source="USDA-SCS, Technical Release 55 (TR-55), 2nd ed., June 1986, ch. 3, "
+    "Example 3-1, path A-B-C-D total",
+    expected=_EXPECTED_TR55_EX31_TOTAL_TC_HOURS,
+    tolerance="1% relative",
+)
+def test_tr55_example_3_1_total_tc(record_validation):
     """TR-55 (1986) Example 3-1, full three-segment path A-B-C-D.
 
     Published total Tc = 0.30 + 0.24 + 0.99 = 1.53 hr. Computed value
@@ -517,10 +640,10 @@ def test_tr55_example_3_1_total_tc():
         ),
     )
 
-    published_hours = 1.53
     result_hours = tc.tr55_tc_minutes(flow_path) / 60.0
+    record_validation(result_hours)
 
-    assert result_hours == pytest.approx(published_hours, rel=0.01)
+    assert result_hours == pytest.approx(_EXPECTED_TR55_EX31_TOTAL_TC_HOURS, rel=0.01)
 
 
 # ---------------------------------------------------------------------------
@@ -688,14 +811,32 @@ def test_time_round_trip(value):
     assert units.seconds_to_minutes(units.minutes_to_seconds(value)) == pytest.approx(value)
 
 
-def test_m_to_ft_known_value():
+@pytest.mark.validation_case(
+    method="Unit conversion (m <-> ft)",
+    kind="analytic",
+    source="International yard and pound agreement (1959): 1 ft = 0.3048 m, exactly",
+    expected=_EXPECTED_M_TO_FT,
+    tolerance="rel 1e-9 (exact by definition)",
+)
+def test_m_to_ft_known_value(record_validation):
     """1 m = 3.280839895... ft (exact, by definition of the international foot)."""
-    assert units.m_to_ft(1.0) == pytest.approx(3.280839895, rel=1e-9)
+    result = units.m_to_ft(1.0)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_M_TO_FT, rel=1e-9)
 
 
-def test_ft_to_m_known_value():
+@pytest.mark.validation_case(
+    method="Unit conversion (m <-> ft)",
+    kind="analytic",
+    source="International yard and pound agreement (1959): 1 ft = 0.3048 m, exactly",
+    expected=_EXPECTED_FT_TO_M,
+    tolerance="rel 1e-9 (exact by definition)",
+)
+def test_ft_to_m_known_value(record_validation):
     """1 ft = 0.3048 m (exact, by definition of the international foot)."""
-    assert units.ft_to_m(1.0) == pytest.approx(0.3048, rel=1e-9)
+    result = units.ft_to_m(1.0)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_FT_TO_M, rel=1e-9)
 
 
 def test_slope_percent_round_trip():

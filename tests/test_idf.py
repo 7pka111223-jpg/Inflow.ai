@@ -34,6 +34,16 @@ from qdrainage.hydrology.errors import (
 from qdrainage.hydrology.units import UnitSystem
 
 # ---------------------------------------------------------------------------
+# Validation-case reference values -- see tests/conftest.py.
+# ---------------------------------------------------------------------------
+
+_EXPECTED_BILINEAR_MM_PER_HR = 90.0
+_EXPECTED_IMPERIAL_60MIN_MM_PER_HR = 25.4
+_EXPECTED_TALBOT_MM_PER_HR = 1000.0 / (25.0 + 5.0)
+_EXPECTED_SHERMAN_MM_PER_HR = 2000.0 / (40.0 ** 0.75)
+_EXPECTED_BERNARD_MM_PER_HR = 1500.0 / (50.0 ** 0.8)
+
+# ---------------------------------------------------------------------------
 # depth/intensity round trip
 # ---------------------------------------------------------------------------
 
@@ -78,7 +88,14 @@ def _small_table() -> idf.TabulatedIDF:
     )
 
 
-def test_tabulated_idf_bilinear_interpolation_analytic_check():
+@pytest.mark.validation_case(
+    method="IDF Bilinear Interpolation (log-duration)",
+    kind="analytic",
+    source="Bilinear interpolation, log-duration x linear-return-period (module docstring)",
+    expected=_EXPECTED_BILINEAR_MM_PER_HR,
+    tolerance="abs 1e-9 (weights are exact powers of 2 in binary)",
+)
+def test_tabulated_idf_bilinear_interpolation_analytic_check(record_validation):
     """Analytic check (bilinear interpolation, log-duration x linear-return-period).
 
     Table (mm/hr):
@@ -100,7 +117,8 @@ def test_tabulated_idf_bilinear_interpolation_analytic_check():
     table = _small_table()
     duration_min = 10.0 ** 1.5
     result = table.intensity(duration_min, 26.0)
-    assert result == pytest.approx(90.0, abs=1e-9)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_BILINEAR_MM_PER_HR, abs=1e-9)
 
 
 def test_tabulated_idf_exact_grid_point():
@@ -216,7 +234,14 @@ def test_load_idf_csv_and_write_idf_csv_aliases_match_methods():
         assert loaded.durations_min == table.durations_min
 
 
-def test_tabulated_idf_from_csv_converts_imperial_units():
+@pytest.mark.validation_case(
+    method="IDF Imperial Unit Conversion (in/hr -> mm/hr)",
+    kind="analytic",
+    source="1 in = 25.4 mm, exact by definition of the international inch",
+    expected=_EXPECTED_IMPERIAL_60MIN_MM_PER_HR,
+    tolerance="abs 1e-9 (exact by definition)",
+)
+def test_tabulated_idf_from_csv_converts_imperial_units(record_validation):
     """Analytic check: 1 in/hr = 25.4 mm/hr (MM_PER_IN, exact by definition)."""
     with tempfile.TemporaryDirectory() as tmpdir:
         path = os.path.join(tmpdir, "imperial.csv")
@@ -226,7 +251,9 @@ def test_tabulated_idf_from_csv_converts_imperial_units():
             handle.write("120,0.5\n")
 
         table = idf.TabulatedIDF.from_csv(path, source_units=UnitSystem.IMPERIAL)
-        assert table.intensity(60.0, 10.0) == pytest.approx(25.4)
+        result_60min = table.intensity(60.0, 10.0)
+        record_validation(result_60min)
+        assert result_60min == pytest.approx(_EXPECTED_IMPERIAL_60MIN_MM_PER_HR)
         assert table.intensity(120.0, 10.0) == pytest.approx(12.7)
 
 
@@ -261,15 +288,30 @@ def test_tabulated_idf_from_csv_missing_file_raises_data_format_error():
 # ---------------------------------------------------------------------------
 
 
-def test_coefficient_idf_talbot_analytic_check():
+@pytest.mark.validation_case(
+    method="IDF Coefficient Form: Talbot",
+    kind="analytic",
+    source="Talbot IDF formula, i = a / (t + b)",
+    expected=_EXPECTED_TALBOT_MM_PER_HR,
+    tolerance="abs 1e-9 (exact arithmetic)",
+)
+def test_coefficient_idf_talbot_analytic_check(record_validation):
     """Analytic check: Talbot i = a / (t + b). a=1000, b=5, t=25 -> 1000/30."""
     curve = idf.CoefficientIDF.single(idf.IDFForm.TALBOT, a=1000.0, b=5.0, return_period_yr=10.0)
-    expected = 1000.0 / (25.0 + 5.0)
-    assert curve.intensity(25.0, 10.0) == pytest.approx(expected)
+    result = curve.intensity(25.0, 10.0)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_TALBOT_MM_PER_HR)
     assert curve.form == idf.IDFForm.TALBOT
 
 
-def test_coefficient_idf_sherman_analytic_check():
+@pytest.mark.validation_case(
+    method="IDF Coefficient Form: Sherman",
+    kind="analytic",
+    source="Sherman IDF formula, i = a / (t + b)^c",
+    expected=_EXPECTED_SHERMAN_MM_PER_HR,
+    tolerance="abs 1e-9 (exact arithmetic)",
+)
+def test_coefficient_idf_sherman_analytic_check(record_validation):
     """Analytic check: Sherman i = a / (t + b)**c. a=2000, b=10, c=0.75, t=30.
 
     Computed independently with bare ``math`` calls, not via the class under
@@ -280,15 +322,24 @@ def test_coefficient_idf_sherman_analytic_check():
     curve = idf.CoefficientIDF.single(
         idf.IDFForm.SHERMAN, a=2000.0, b=10.0, c=0.75, return_period_yr=10.0
     )
-    expected = 2000.0 / (40.0 ** 0.75)
-    assert curve.intensity(30.0, 10.0) == pytest.approx(expected)
+    result = curve.intensity(30.0, 10.0)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_SHERMAN_MM_PER_HR)
 
 
-def test_coefficient_idf_bernard_analytic_check():
+@pytest.mark.validation_case(
+    method="IDF Coefficient Form: Bernard",
+    kind="analytic",
+    source="Bernard IDF formula, i = a / t^c",
+    expected=_EXPECTED_BERNARD_MM_PER_HR,
+    tolerance="abs 1e-9 (exact arithmetic)",
+)
+def test_coefficient_idf_bernard_analytic_check(record_validation):
     """Analytic check: Bernard i = a / t**c. a=1500, c=0.8, t=50 -> 1500/50**0.8."""
     curve = idf.CoefficientIDF.single(idf.IDFForm.BERNARD, a=1500.0, c=0.8, return_period_yr=10.0)
-    expected = 1500.0 / (50.0 ** 0.8)
-    assert curve.intensity(50.0, 10.0) == pytest.approx(expected)
+    result = curve.intensity(50.0, 10.0)
+    record_validation(result)
+    assert result == pytest.approx(_EXPECTED_BERNARD_MM_PER_HR)
 
 
 def test_coefficient_idf_out_of_range_duration_raises():

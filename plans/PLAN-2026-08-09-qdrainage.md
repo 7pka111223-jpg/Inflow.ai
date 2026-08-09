@@ -113,7 +113,7 @@ This phase ships before any QGIS code, because it is the only part with a *corre
 **Acceptance:** `pytest tests/test_losses.py tests/test_scs.py tests/test_hydrographs.py` passes; each test's expected value is cited to a published worked example (TR-55 or NEH-4) in a comment and matched to within 2%; a test asserts hydrograph volume equals total runoff depth × area within 1%; a test asserts `Ia=0.05S` produces a different, documented result rather than silently equalling `0.2S`.
 **Depends on:** 1.1, 1.2, 1.3
 
-### Task 1.5 [model: claude-sonnet-5 | effort: high] [P]
+### Task 1.5 [model: claude-sonnet-5 | effort: high] [P] ✅ done 2026-08-09
 **Context:** The Rational method gives a peak, not a hydrograph. The plugin draws one anyway, using the Modified Rational trapezoid, because that is the shape used for storage sizing and therefore the shape that survives into v2.
 **Inputs:** `qdrainage/hydrology/rational.py` from task 1.1; `units.py`, `tc.py`, `idf.py`.
 **Work:** Implement metric Rational `Q = 0.00278 · C · i · A` (i in mm/hr, A in ha, Q in m³/s) with the constant defined as a named module-level value carrying a derivation comment. Implement the Modified Rational trapezoidal hydrograph: rise over `Tc`, plateau over `D − Tc`, recession over `Tc`, degenerating to a symmetric triangle when `D = Tc`. Default the design duration to `D = Tc` for peak-flow calculation. Attach a machine-readable flag to every Rational hydrograph marking it an approximation of shape rather than a routed result, so the UI can label it.
@@ -122,7 +122,7 @@ This phase ships before any QGIS code, because it is the only part with a *corre
 **Acceptance:** `pytest tests/test_rational.py` passes; a test computes a textbook Rational peak cited by source to within 1%; a test asserts the trapezoid's area equals `C·i·A·D` within 1%; a test asserts the shape degenerates to a symmetric triangle at `D = Tc`; a test asserts the approximation flag is set.
 **Depends on:** 1.1, 1.2, 1.3
 
-### Task 1.7 [model: claude-sonnet-5 | effort: high] — ADDED 2026-08-09 during execution
+### Task 1.7 [model: claude-sonnet-5 | effort: high] — ADDED 2026-08-09 during execution ✅ done 2026-08-09
 **Context:** A gap in the original plan. Task 1.1 created `catchment.py`, `scenario.py` and `results.py` to hold the shared dataclasses, but tasks 1.2–1.5 were each scoped to a specific algorithm module and 6.1 owns only `storage.py` — so **no task was ever assigned to implement these three modules' bodies**. 25 `NotImplementedError` stubs remain in them. Task 2.1 (GeoPackage round-trip) and 5.2 (run analysis) both consume them, so this blocks Phase 2.
 **Inputs:** `qdrainage/hydrology/catchment.py` (4 stubs), `scenario.py` (11 stubs), `results.py` (10 stubs); the completed `units.py`, `tc.py`, `idf.py`, `storms.py`, `losses.py`, `scs.py`, `hydrographs.py`, `rational.py`.
 **Work:** Implement every remaining body in those three modules: `Catchment`'s derived properties and validation (`area_ha`, `require()`, …); `Scenario`'s `fingerprint()`, `to_dict()`, `describe()` and any defaulting; `RunResult`/`CatchmentEventResult`/`HydrographRow` construction, the long-format flattening, `run_scenario` and `compare_runs`. `Scenario.fingerprint()` must be **stable across processes** (no `hash()`, which is salted per interpreter run) because task 5.2 uses scenarios to version runs that persist in a GeoPackage.

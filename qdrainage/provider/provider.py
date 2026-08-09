@@ -16,6 +16,7 @@ from qgis.core import QgsProcessingAlgorithm, QgsProcessingProvider
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
+from .catchment_params import DeriveCatchmentParametersAlgorithm
 from .depression_mask import DepressionMaskAlgorithm
 from .fill_depressions import FillDepressionsAlgorithm
 from .flow_accumulation import D8FlowAccumulationAlgorithm
@@ -65,8 +66,10 @@ class QDrainageProvider(QgsProcessingProvider):
         Task 2.2 added :class:`RationalPeakFlowAlgorithm`. Task 3.2 appends
         the four terrain algorithms. Task 3.3 appends
         :class:`FlowArrowsAlgorithm`, which consumes the D8 direction
-        raster those algorithms produce. Later tasks (4.3, 5.2) append
-        their algorithms here without changing anything above this method.
+        raster those algorithms produce. Task 4.3 appends
+        :class:`DeriveCatchmentParametersAlgorithm`. Later tasks (5.2)
+        append their algorithms here without changing anything above this
+        method.
         """
         algorithms: List[QgsProcessingAlgorithm] = [
             RationalPeakFlowAlgorithm(),
@@ -75,6 +78,7 @@ class QDrainageProvider(QgsProcessingProvider):
             D8FlowAccumulationAlgorithm(),
             DepressionMaskAlgorithm(),
             FlowArrowsAlgorithm(),
+            DeriveCatchmentParametersAlgorithm(),
         ]
         for algorithm in algorithms:
             self.addAlgorithm(algorithm)

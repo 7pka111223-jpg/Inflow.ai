@@ -3,11 +3,33 @@
 Renders the fixed seven-step workflow (register DEM -> derive terrain ->
 define catchments -> assign parameters -> assign rainfall -> run ->
 results, see :mod:`qdrainage.gui.workflow`) and hosts manual catchment
-drawing (task 4.1) plus pour-point delineation and the terrain-comparison
-overlay (task 4.2). Every other step is a clearly-marked placeholder --
-catchment parameter derivation (task 4.3), the rainfall panel (task 5.1)
-and the results tabs (task 5.4) are all out of this task's scope and are
-left as disabled, labelled sections rather than stubbed-out behaviour.
+drawing (task 4.1), pour-point delineation and the terrain-comparison
+overlay (task 4.2), and catchment parameter derivation (task 4.3). The
+remaining steps are still clearly-marked placeholders -- the rainfall panel
+(task 5.1) and the results tabs (task 5.4) are out of this task's scope and
+are left as disabled, labelled sections rather than stubbed-out behaviour.
+
+Catchment parameter derivation
+-------------------------------
+:meth:`_run_derive_parameters` is the "Derive Parameters (All)" / "Recompute
+Parameters (Out of Date)" action: for every catchment (or, for recompute,
+every catchment with ``params_stale`` set), it computes planimetric
+area/perimeter/centroid from the stored polygon (plain ``QgsGeometry``
+arithmetic), rasterises that polygon onto the loaded filled-DEM grid, and
+calls :func:`qdrainage.terrain.params.derive_catchment_parameters` for the
+terrain numbers (mean elevation, mean slope, longest flow path, 10-85
+slope) and :func:`qdrainage.hydrology.tc.time_of_concentration` for Tc by
+every method, before writing the result straight back with
+:meth:`~qdrainage.model.gpkg.ModelGeoPackage.write_catchment_parameters` --
+the same write-back call the Processing algorithm
+(:class:`qdrainage.provider.catchment_params.DeriveCatchmentParametersAlgorithm`)
+uses, so the two entry points can never drift into computing a catchment's
+parameters two different ways. That call always clears ``params_stale``,
+which is why "Recompute Parameters" both re-derives and un-flags a
+catchment in one step. :meth:`_refresh_parameters_status` is the "surface
+*why*" half: it lists every currently-stale catchment and names the
+model's registered DEM, so a user who sees the flag can tell at a glance
+whether it is the DEM or something else that moved.
 
 Pour-point delineation and the comparison overlay
 ----------------------------------------------------
@@ -74,16 +96,20 @@ This module imports ``qgis.core``, ``qgis.gui`` and ``qgis.PyQt`` at module
 level and so cannot be imported, let alone instantiated, in the QGIS-free
 environment this task was built in. Every piece of logic that *can* be
 tested without QGIS -- the overlap/coverage arithmetic, the workflow
-gating, and (task 4.2) the upstream trace, the snap tie-break, the
-polygon boundary tracer and the comparison set arithmetic -- has already
-been pulled out into :mod:`qdrainage.gui.geometry`,
-:mod:`qdrainage.gui.workflow` and :mod:`qdrainage.terrain.watershed` and is
-genuinely unit tested there; this module (and
-:mod:`qdrainage.gui.tools.pour_point`) is intentionally thin glue on top of
-all three -- raster I/O via ``QgsRasterLayer``/``QgsRasterBlock``, the pixel
-grid <-> world coordinate arithmetic, and building the resulting
-``QgsGeometry``/``QgsVectorLayer`` objects. See the task's reporting
-contract for exactly what was and was not verified.
+gating, (task 4.2) the upstream trace, the snap tie-break, the polygon
+boundary tracer and the comparison set arithmetic, and (task 4.3) the
+longest-flow-path trace, the 10-85 slope, the mean-slope/mean-elevation
+definitions, and the ``params_stale`` set/clear machinery itself -- has
+already been pulled out into :mod:`qdrainage.gui.geometry`,
+:mod:`qdrainage.gui.workflow`, :mod:`qdrainage.terrain.watershed`,
+:mod:`qdrainage.terrain.params` and :mod:`qdrainage.model.gpkg`, and is
+genuinely unit tested there (``tests/test_catchment_params.py`` for task
+4.3's share); this module (and :mod:`qdrainage.gui.tools.pour_point`) is
+intentionally thin glue on top of all of them -- raster I/O via
+``QgsRasterLayer``/``QgsRasterBlock``, the pixel grid <-> world coordinate
+arithmetic, and building the resulting ``QgsGeometry``/``QgsVectorLayer``
+objects and the ``ModelGeoPackage`` write-back calls. See the task's
+reporting contract for exactly what was and was not verified.
 """
 
 from __future__ import annotations
@@ -102,6 +128,7 @@ from qgis.core import (
     QgsFeature,
     QgsGeometry,
     QgsPointXY,
+    QgsProcessingException,
     QgsProject,
     QgsRasterLayer,
     QgsVectorLayer,
@@ -124,13 +151,17 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..hydrology.catchment import Catchment, Point2D
+from ..hydrology.errors import InsufficientDataError
+from ..hydrology.tc import DEFAULT_MIN_TC_MINUTES, TcMethod, time_of_concentration
 from ..model.gpkg import ModelError, ModelGeoPackage, SchemaVersionError
+from ..provider.common import require_projected_crs
 from ..terrain import (
     DEFAULT_SNAP_RADIUS_CELLS,
     InvalidGridError,
     InvalidParameterError,
     TerrainError,
     compare_catchments,
+    derive_catchment_parameters,
     polygonize_mask,
     snap_pour_point,
     upstream_mask,
@@ -166,6 +197,13 @@ class QDrainageDock(QDockWidget):
         self._pour_point_mode: Optional[str] = None  # "delineate" or "compare"
         self._direction_layer: Optional[QgsRasterLayer] = None
         self._accumulation_layer: Optional[QgsRasterLayer] = None
+
+        # Catchment parameter derivation (task 4.3). Reuses _direction_layer
+        # above -- the same D8 direction raster the flow path is traced
+        # through for pour-point delineation is exactly the one parameter
+        # derivation needs too, so there is no separate "browse direction"
+        # control here.
+        self._filled_dem_layer: Optional[QgsRasterLayer] = None
 
         # WorkflowStep -> display QLabel, built once in _build_ui.
         self._step_labels: Dict[WorkflowStep, QLabel] = {}
@@ -225,7 +263,7 @@ class QDrainageDock(QDockWidget):
         layout.addWidget(self._build_dem_group())
         layout.addWidget(self._build_catchments_group())
         layout.addWidget(self._build_pour_point_group())
-        layout.addWidget(self._build_placeholder_group(WorkflowStep.ASSIGN_PARAMETERS))
+        layout.addWidget(self._build_parameters_group())
         layout.addWidget(self._build_placeholder_group(WorkflowStep.ASSIGN_RAINFALL))
         layout.addWidget(self._build_placeholder_group(WorkflowStep.RUN))
         layout.addWidget(self._build_placeholder_group(WorkflowStep.RESULTS))
@@ -425,6 +463,86 @@ class QDrainageDock(QDockWidget):
 
         return group
 
+    def _build_parameters_group(self) -> QGroupBox:
+        group = QGroupBox(self._step_names[WorkflowStep.ASSIGN_PARAMETERS], self)
+        layout = QVBoxLayout(group)
+
+        note = QLabel(
+            self.tr(
+                "Derives planimetric area, perimeter, centroid, mean "
+                "elevation, mean slope, the longest flow path and its "
+                "10-85 slope for every catchment, plus time of "
+                "concentration by every method. Requires a filled "
+                "(depression-conditioned) DEM below and the Flow "
+                "Direction raster loaded above, under 'Pour Point "
+                "Delineation'."
+            ),
+            group,
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        self._filled_dem_label = QLabel(self.tr("Filled DEM: not set."), group)
+        self._filled_dem_label.setWordWrap(True)
+        layout.addWidget(self._filled_dem_label)
+        filled_dem_button = QPushButton(self.tr("Browse Filled DEM..."), group)
+        filled_dem_button.setToolTip(
+            self.tr(
+                "The depression-filled DEM the Flow Direction raster above "
+                "was traced from (the 'Filled DEM used internally' optional "
+                "output of the D8 Flow Direction Processing algorithm)."
+            )
+        )
+        filled_dem_button.clicked.connect(self._on_browse_filled_dem_clicked)
+        layout.addWidget(filled_dem_button)
+
+        tc_row = QHBoxLayout()
+        tc_row.addWidget(QLabel(self.tr("Tc method to select:"), group))
+        self._tc_method_combo = QComboBox(group)
+        self._tc_method_combo.addItem(self.tr("Kirpich"), TcMethod.KIRPICH)
+        self._tc_method_combo.addItem(self.tr("SCS lag"), TcMethod.SCS_LAG)
+        self._tc_method_combo.setToolTip(
+            self.tr(
+                "Every method is still computed and stored for side-by-side "
+                "comparison; this only picks which one becomes the "
+                "catchment's selected Tc. SCS lag needs a curve number -- "
+                "if none is assigned yet, Kirpich is used instead for that "
+                "catchment."
+            )
+        )
+        tc_row.addWidget(self._tc_method_combo)
+        layout.addLayout(tc_row)
+
+        buttons = QHBoxLayout()
+        derive_button = QPushButton(self.tr("Derive Parameters (All)"), group)
+        derive_button.setToolTip(
+            self.tr("Derive parameters for every catchment in the model.")
+        )
+        derive_button.clicked.connect(self._on_derive_parameters_clicked)
+        buttons.addWidget(derive_button)
+
+        recompute_button = QPushButton(self.tr("Recompute Parameters (Out of Date)"), group)
+        recompute_button.setToolTip(
+            self.tr(
+                "Re-derive parameters only for catchments currently flagged "
+                "'out of date' below, clearing that flag."
+            )
+        )
+        recompute_button.clicked.connect(self._on_recompute_parameters_clicked)
+        buttons.addWidget(recompute_button)
+        layout.addLayout(buttons)
+
+        self._parameters_status_label = QLabel(self.tr("No model open."), group)
+        self._parameters_status_label.setWordWrap(True)
+        layout.addWidget(self._parameters_status_label)
+
+        self._stale_list = QListWidget(group)
+        self._stale_list.setSelectionMode(QAbstractItemView.NoSelection)
+        self._stale_list.setMaximumHeight(100)
+        layout.addWidget(self._stale_list)
+
+        return group
+
     def _build_placeholder_group(self, step: WorkflowStep) -> QGroupBox:
         group = QGroupBox(self._step_names[step], self)
         layout = QVBoxLayout(group)
@@ -460,7 +578,12 @@ class QDrainageDock(QDockWidget):
             dem_registered=dem_registered,
             terrain_derived=False,  # not tracked in v1; see ModelState docstring
             has_catchments=has_catchments,
-            parameters_assigned=False,  # placeholder: task 4.3
+            # Still a placeholder: ModelState.parameters_assigned means every
+            # catchment has everything a run needs, which also requires
+            # CN/C (task 4.5, not yet landed) on top of the terrain/Tc
+            # parameters task 4.3 derives -- so this stays False here even
+            # though terrain/Tc derivation itself is now implemented.
+            parameters_assigned=False,
             rainfall_assigned=False,  # placeholder: task 5.1
             has_run=False,  # placeholder: task 5.2
         )
@@ -495,6 +618,7 @@ class QDrainageDock(QDockWidget):
         self._refresh_model_label()
         self._refresh_workflow()
         self._refresh_catchments()
+        self._refresh_parameters_status()
 
     def _refresh_model_label(self) -> None:
         if self._model_path is None:
@@ -1221,6 +1345,272 @@ class QDrainageDock(QDockWidget):
                 "was needed."
             ).format(catchment.name, comparison.jaccard)
         self.iface.messageBar().pushMessage(self.tr("QDrainage"), message, level=Qgis.Info)
+
+    # ------------------------------------------------------------------
+    # Catchment parameter derivation (task 4.3)
+    # ------------------------------------------------------------------
+
+    def _on_browse_filled_dem_clicked(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            self.tr("Filled DEM"),
+            "",
+            self.tr("Raster files (*.tif *.tiff *.asc *.img);;All files (*)"),
+        )
+        if not path:
+            return
+        layer = QgsRasterLayer(path, "filled_dem")
+        if not layer.isValid():
+            QMessageBox.warning(
+                self, self.tr("Filled DEM"), self.tr("'{0}' is not a readable raster.").format(path)
+            )
+            return
+        self._filled_dem_layer = layer
+        self._filled_dem_label.setText(self.tr("Filled DEM: {0}").format(path))
+
+    def _on_derive_parameters_clicked(self) -> None:
+        self._run_derive_parameters(only_stale=False)
+
+    def _on_recompute_parameters_clicked(self) -> None:
+        self._run_derive_parameters(only_stale=True)
+
+    def _run_derive_parameters(self, only_stale: bool) -> None:
+        if self._model is None:
+            QMessageBox.warning(
+                self, self.tr("Derive Parameters"), self.tr("Create or open a model first.")
+            )
+            return
+        if self._filled_dem_layer is None or self._direction_layer is None:
+            QMessageBox.warning(
+                self,
+                self.tr("Derive Parameters"),
+                self.tr(
+                    "Load a filled DEM and a Flow Direction raster first "
+                    "(the Flow Direction raster is browsed above, under "
+                    "'Pour Point Delineation')."
+                ),
+            )
+            return
+
+        try:
+            require_projected_crs(self._filled_dem_layer.crs(), self._filled_dem_layer.name())
+        except QgsProcessingException as exc:
+            QMessageBox.warning(self, self.tr("Derive Parameters"), str(exc))
+            return
+
+        try:
+            elevation_array = self._read_raster_array(self._filled_dem_layer)
+            direction_array = self._read_direction_array(self._direction_layer)
+        except Exception as exc:  # noqa: BLE001 - never crash the dock on a click
+            QMessageBox.critical(
+                self,
+                self.tr("Derive Parameters"),
+                self.tr("Could not read the rasters: {0}").format(exc),
+            )
+            return
+
+        cellsize_x, cellsize_y = self._cellsize(self._filled_dem_layer)
+
+        try:
+            catchment_ids = self._model.list_catchment_ids()
+        except Exception:  # noqa: BLE001 - defensive, never crash the dock
+            catchment_ids = ()
+
+        updated = 0
+        skipped: List[str] = []
+        for catchment_id in catchment_ids:
+            try:
+                catchment, rings = self._model.read_catchment(catchment_id)
+            except Exception:  # noqa: BLE001 - skip an unreadable row rather than crash
+                continue
+            if only_stale and not catchment.params_stale:
+                continue
+            try:
+                self._derive_one_catchment(
+                    catchment, rings[0], elevation_array, direction_array, cellsize_x, cellsize_y
+                )
+                updated += 1
+            except (InvalidGridError, InvalidParameterError, TerrainError) as exc:
+                skipped.append(self.tr("{0}: {1}").format(catchment.name, exc))
+
+        if skipped:
+            self.iface.messageBar().pushMessage(
+                self.tr("Derive Parameters"),
+                self.tr("{0} catchment(s) could not be derived: {1}").format(
+                    len(skipped), "; ".join(skipped)
+                ),
+                level=Qgis.Warning,
+            )
+        self.iface.messageBar().pushMessage(
+            self.tr("QDrainage"),
+            self.tr("Derived parameters for {0} catchment(s).").format(updated),
+            level=Qgis.Info,
+        )
+        self._refresh_all()
+
+    def _cellsize(self, layer: QgsRasterLayer) -> Tuple[float, float]:
+        extent = layer.extent()
+        return extent.width() / layer.width(), extent.height() / layer.height()
+
+    def _derive_one_catchment(
+        self,
+        catchment: Catchment,
+        ring: Sequence[Tuple[float, float]],
+        elevation_array: np.ndarray,
+        direction_array: np.ndarray,
+        cellsize_x: float,
+        cellsize_y: float,
+    ) -> None:
+        geom = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in ring]])
+        if geom.isEmpty() or geom.area() <= 0.0:
+            raise InvalidParameterError(
+                self.tr("catchment '{0}': polygon is empty or degenerate").format(catchment.name)
+            )
+        area_m2 = geom.area()
+        perimeter_m = geom.length()
+        centroid_point = geom.centroid().asPoint()
+        centroid = Point2D(centroid_point.x(), centroid_point.y())
+
+        mask = self._rasterize_polygon(self._filled_dem_layer, ring)
+        if not bool(mask.any()):
+            self._model.write_catchment_parameters(
+                catchment.id,
+                area_m2=area_m2,
+                perimeter_m=perimeter_m,
+                centroid=centroid,
+                mean_elevation_m=None,
+                mean_slope=None,
+                longest_flow_path_m=None,
+                path_slope_1085=None,
+                outlet=catchment.outlet,
+                tc_minutes=None,
+                tc_method=None,
+                tc_by_method=None,
+            )
+            return
+
+        outlet_row: Optional[int] = None
+        outlet_col: Optional[int] = None
+        if catchment.outlet is not None:
+            raster_point = self._transform_to_layer_crs(
+                QgsPointXY(catchment.outlet.x, catchment.outlet.y), self._filled_dem_layer
+            )
+            row, col = self._world_to_grid(self._filled_dem_layer, raster_point)
+            if mask[row, col]:
+                outlet_row, outlet_col = row, col
+            # Else: a stored outlet that has drifted outside the (possibly
+            # since-edited) polygon is not trustworthy as a pour point --
+            # fall through to the lowest-masked-cell default below rather
+            # than tracing a path to a point outside the catchment.
+
+        bundle = derive_catchment_parameters(
+            elevation_array,
+            direction_array,
+            mask,
+            outlet_row=outlet_row,
+            outlet_col=outlet_col,
+            cellsize_x=cellsize_x,
+            cellsize_y=cellsize_y,
+        )
+
+        outlet_point = catchment.outlet
+        if outlet_point is None or outlet_row is None:
+            outlet_world = self._grid_ring_to_model_crs(
+                self._filled_dem_layer,
+                [(bundle.outlet_col + 0.5, bundle.outlet_row + 0.5)],
+            )[0]
+            outlet_point = Point2D(outlet_world[0], outlet_world[1])
+
+        selected_method = self._tc_method_combo.currentData()
+        tc_result = None
+        try:
+            tc_result = time_of_concentration(
+                method=selected_method,
+                longest_flow_path_m=bundle.longest_flow_path_m,
+                path_slope=bundle.path_slope_1085,
+                cn=catchment.cn,
+                min_tc_minutes=DEFAULT_MIN_TC_MINUTES,
+            )
+        except InsufficientDataError:
+            if selected_method != TcMethod.KIRPICH:
+                try:
+                    tc_result = time_of_concentration(
+                        method=TcMethod.KIRPICH,
+                        longest_flow_path_m=bundle.longest_flow_path_m,
+                        path_slope=bundle.path_slope_1085,
+                        min_tc_minutes=DEFAULT_MIN_TC_MINUTES,
+                    )
+                except InsufficientDataError:
+                    tc_result = None
+
+        tc_by_method: Optional[Dict[str, Optional[float]]] = None
+        tc_minutes = None
+        tc_method = None
+        if tc_result is not None:
+            tc_by_method = {
+                method.value: value for method, value in tc_result.by_method.items()
+            }
+            tc_minutes = tc_result.tc_minutes
+            tc_method = tc_result.method
+
+        self._model.write_catchment_parameters(
+            catchment.id,
+            area_m2=area_m2,
+            perimeter_m=perimeter_m,
+            centroid=centroid,
+            mean_elevation_m=bundle.mean_elevation_m,
+            mean_slope=bundle.mean_slope,
+            longest_flow_path_m=bundle.longest_flow_path_m,
+            path_slope_1085=bundle.path_slope_1085,
+            outlet=outlet_point,
+            tc_minutes=tc_minutes,
+            tc_method=tc_method,
+            tc_by_method=tc_by_method,
+        )
+
+    def _refresh_parameters_status(self) -> None:
+        if self._model is None:
+            self._parameters_status_label.setText(self.tr("No model open."))
+            self._stale_list.clear()
+            return
+
+        try:
+            ids = self._model.list_catchment_ids()
+        except Exception:  # noqa: BLE001 - defensive, never crash the dock
+            ids = ()
+
+        stale_names: List[str] = []
+        for catchment_id in ids:
+            try:
+                catchment, _rings = self._model.read_catchment(catchment_id)
+            except Exception:  # noqa: BLE001 - skip an unreadable row rather than crash
+                continue
+            if catchment.params_stale:
+                stale_names.append(catchment.name)
+
+        self._stale_list.clear()
+        if not stale_names:
+            self._parameters_status_label.setText(
+                self.tr("All catchment parameters are up to date.")
+            )
+            return
+
+        try:
+            dem_path = self._model.read_meta().get("dem_path")
+        except Exception:  # noqa: BLE001 - defensive, never crash the dock
+            dem_path = None
+        dem_text = dem_path if dem_path else self.tr("(no DEM registered)")
+
+        self._parameters_status_label.setText(
+            self.tr(
+                "{0} catchment(s) have out-of-date parameters -- the "
+                "registered DEM ('{1}') no longer matches what they were "
+                "derived from, or their geometry changed since. Use "
+                "'Recompute Parameters' to update them."
+            ).format(len(stale_names), dem_text)
+        )
+        for name in stale_names:
+            self._stale_list.addItem(name)
 
     # ------------------------------------------------------------------
     # Catchment list / overlap / coverage refresh

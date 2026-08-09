@@ -384,7 +384,20 @@ class Scenario:
             else "{0:g} min".format(self.timestep_min)
         )
 
-        return (
+        profile_label = self.storm_profile_kind.value
+        if self.storm_profile_kind is StormProfileKind.ALTERNATING_BLOCK:
+            profile_label += " (peak at {0:.2f} of duration)".format(
+                self.peak_position
+            )
+        elif self.storm_profile_kind is StormProfileKind.USER_CSV:
+            profile_label += " ({0})".format(self.user_profile_path or "no file set")
+
+        lines = [
+            # The calculation method leads, because it changes every number
+            # produced while changing nothing else on screen. Omitting it was
+            # a real defect: a user switching Rational to SCS saw an identical
+            # assumptions strip beside completely different peak flows.
+            "method: {0}".format(self.method.value),
             "Tc: {0} (floor {1:g} min)".format(
                 self.tc_method.value, self.min_tc_minutes
             ),
@@ -392,9 +405,12 @@ class Scenario:
             "{0} ({1})".format(amc_labels[self.amc], conversion),
             "PRF {0:g}".format(self.peak_rate_factor),
             "uplift x{0:.2f}".format(self.default_climate_uplift),
-            "storm profile: {0}".format(self.storm_profile_kind.value),
+            "storm profile: {0}".format(profile_label),
             "timestep: {0}".format(timestep_label),
-        )
+        ]
+        if self.idf_id:
+            lines.append("IDF: {0}".format(self.idf_id))
+        return tuple(lines)
 
     def validate(self) -> None:
         """Check every field against its valid range.

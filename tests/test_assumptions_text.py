@@ -183,12 +183,21 @@ _FIELD_OVERRIDES = {
     "default_climate_uplift": 1.3,
     "timestep_min": 2.0,
     "timestep_fraction": 0.05,
+    # These four were originally in the "no describe() line" list below,
+    # which meant the assumptions strip stayed identical while the numbers
+    # changed underneath it. `method` was the serious one: switching
+    # Rational to SCS changes every peak flow. describe() now covers them.
+    "method": HydrographMethod.RATIONAL,
+    "idf_id": "different-idf",
+    "peak_position": 0.9,
 }
 
+# `user_profile_path` only reaches describe() when the profile kind is
+# USER_CSV -- on any other kind it genuinely cannot move the text, which is
+# correct rather than a gap. `extras` is a free-form bag with no defined
+# rendering. Both still change the fingerprint, so a run made with either
+# one different is still stored as a distinct scenario.
 _FINGERPRINT_FIELDS_WITH_NO_DESCRIBE_LINE = (
-    "method",
-    "idf_id",
-    "peak_position",
     "user_profile_path",
     "extras",
 )
@@ -210,17 +219,13 @@ def test_changing_one_scenario_field_changes_the_strip_text(field_name):
 
 @pytest.mark.parametrize("field_name", _FINGERPRINT_FIELDS_WITH_NO_DESCRIBE_LINE)
 def test_fingerprinted_fields_with_no_describe_line_do_not_move_the_strip(field_name):
-    """Documents the known gap rather than hiding it: these fields change
-    the scenario's fingerprint (and so a run's numeric result) but have no
-    line in Scenario.describe(), so the assumptions strip -- which only
-    ever renders describe()'s own text -- cannot reflect them. Fixing that
-    would mean changing describe() itself, which is
-    qdrainage.hydrology.scenario's territory, not this task's."""
+    """The two remaining fields that change a scenario's fingerprint without
+    moving the strip text, and why that is correct rather than a gap:
+    ``user_profile_path`` is rendered only when the profile kind is
+    USER_CSV (this baseline is not), and ``extras`` is a free-form bag with
+    no defined rendering. Both still distinguish stored scenarios."""
     baseline = _scenario()
     overrides = {
-        "method": HydrographMethod.RATIONAL,
-        "idf_id": "different-idf",
-        "peak_position": 0.9,
         "user_profile_path": "/tmp/profile.csv",
         "extras": {"note": "differs"},
     }

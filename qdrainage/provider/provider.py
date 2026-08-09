@@ -19,6 +19,7 @@ from qgis.PyQt.QtGui import QIcon
 from .depression_mask import DepressionMaskAlgorithm
 from .fill_depressions import FillDepressionsAlgorithm
 from .flow_accumulation import D8FlowAccumulationAlgorithm
+from .flow_arrows import FlowArrowsAlgorithm
 from .flow_direction import D8FlowDirectionAlgorithm
 from .rational_peak import RationalPeakFlowAlgorithm
 
@@ -62,8 +63,10 @@ class QDrainageProvider(QgsProcessingProvider):
         """Register every QDrainage algorithm with this provider.
 
         Task 2.2 added :class:`RationalPeakFlowAlgorithm`. Task 3.2 appends
-        the four terrain algorithms. Later tasks (4.3, 5.2) append their
-        algorithms here without changing anything above this method.
+        the four terrain algorithms. Task 3.3 appends
+        :class:`FlowArrowsAlgorithm`, which consumes the D8 direction
+        raster those algorithms produce. Later tasks (4.3, 5.2) append
+        their algorithms here without changing anything above this method.
         """
         algorithms: List[QgsProcessingAlgorithm] = [
             RationalPeakFlowAlgorithm(),
@@ -71,6 +74,7 @@ class QDrainageProvider(QgsProcessingProvider):
             D8FlowDirectionAlgorithm(),
             D8FlowAccumulationAlgorithm(),
             DepressionMaskAlgorithm(),
+            FlowArrowsAlgorithm(),
         ]
         for algorithm in algorithms:
             self.addAlgorithm(algorithm)

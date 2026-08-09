@@ -23,10 +23,14 @@ Imports: :mod:`errors`, :mod:`idf`. No QGIS, no Qt, no NumPy.
 
 from __future__ import annotations
 
+import csv
+import dataclasses
+import os
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
+from .errors import DataFormatError, InsufficientDataError, InvalidParameterError
 from .idf import IDFCurve, PathLike
 
 __all__ = [
@@ -58,6 +62,12 @@ PROFILE_SUM_TOLERANCE = 1e-9
 
 SCS_24H_DURATION_MIN = 1440.0
 """Duration of the SCS Type I/IA/II/III design storms, minutes (24 hours)."""
+
+_SCS_RESOURCE_FILENAME = "scs_24hr_distributions.csv"
+"""Shipped SCS dimensionless mass-curve CSV, under ``qdrainage/resources/``."""
+
+_DIVISIBILITY_TOLERANCE = 1e-6
+"""Relative tolerance used when checking that a timestep divides a duration."""
 
 
 class StormProfileKind(str, Enum):
@@ -98,6 +108,44 @@ SCS_CURVE_KINDS: Tuple[StormProfileKind, ...] = (
 """The four SCS dimensionless mass-curve kinds, in canonical order."""
 
 
+def _steps_in_duration(duration_min: float, timestep_min: float, caller: str) -> int:
+    """Number of equal timesteps in a duration, validating exact divisibility.
+
+    Args:
+        duration_min: Total duration, minutes.
+        timestep_min: Requested timestep, minutes.
+        caller: Name of the calling function, for the error message.
+
+    Returns:
+        The step count as an integer.
+
+    Raises:
+        InvalidParameterError: If either value is non-positive or the
+            timestep does not divide the duration to within
+            :data:`_DIVISIBILITY_TOLERANCE`.
+    """
+    if duration_min <= 0:
+        raise InvalidParameterError(
+            "{0}: duration_min must be positive, got {1!r}".format(
+                caller, duration_min
+            )
+        )
+    if timestep_min <= 0:
+        raise InvalidParameterError(
+            "{0}: timestep_min must be positive, got {1!r}".format(
+                caller, timestep_min
+            )
+        )
+    raw_steps = duration_min / timestep_min
+    steps = round(raw_steps)
+    if steps < 1 or abs(raw_steps - steps) > _DIVISIBILITY_TOLERANCE * max(steps, 1):
+        raise InvalidParameterError(
+            "{0}: timestep_min {1!r} does not evenly divide duration_min "
+            "{2!r}".format(caller, timestep_min, duration_min)
+        )
+    return steps
+
+
 @dataclass(frozen=True)
 class StormProfile:
     """A dimensionless storm shape: incremental depth fractions over time.
@@ -134,23 +182,28 @@ class StormProfile:
     @property
     def duration_min(self) -> float:
         """Total storm duration, minutes (``len(fractions) * timestep_min``)."""
-        raise NotImplementedError
+        return len(self.fractions) * self.timestep_min
 
     @property
     def n_steps(self) -> int:
         """Number of timesteps, dimensionless count."""
-        raise NotImplementedError
+        return len(self.fractions)
 
     def times_min(self) -> Tuple[float, ...]:
         """Start time of each block, minutes from the start of the storm."""
-        raise NotImplementedError
+        return tuple(i * self.timestep_min for i in range(self.n_steps))
 
     def cumulative_fractions(self) -> Tuple[float, ...]:
         """Cumulative depth fraction at the **end** of each block, dimensionless.
 
         Monotonically non-decreasing, ending at 1.
         """
-        raise NotImplementedError
+        cumulative: List[float] = []
+        running = 0.0
+        for fraction in self.fractions:
+            running += fraction
+            cumulative.append(running)
+        return tuple(cumulative)
 
     def depths_mm(self, total_depth_mm: float) -> Tuple[float, ...]:
         """Incremental rainfall depth per timestep.
@@ -164,7 +217,7 @@ class StormProfile:
             Incremental depths in millimetres, one per timestep, summing to
             ``total_depth_mm``.
         """
-        raise NotImplementedError
+        return tuple(fraction * total_depth_mm for fraction in self.fractions)
 
     def cumulative_depths_mm(self, total_depth_mm: float) -> Tuple[float, ...]:
         """Cumulative rainfall depth at the end of each timestep.
@@ -176,7 +229,9 @@ class StormProfile:
             Cumulative depths in millimetres, ending at ``total_depth_mm``. This
             is the series the SCS-CN loss model consumes.
         """
-        raise NotImplementedError
+        return tuple(
+            fraction * total_depth_mm for fraction in self.cumulative_fractions()
+        )
 
     def hyetograph_mm_per_hr(self, total_depth_mm: float) -> Tuple[float, ...]:
         """Block intensities for plotting.
@@ -187,7 +242,10 @@ class StormProfile:
         Returns:
             Mean intensity within each block, millimetres per hour.
         """
-        raise NotImplementedError
+        return tuple(
+            depth * 60.0 / self.timestep_min
+            for depth in self.depths_mm(total_depth_mm)
+        )
 
     def resample(self, timestep_min: float) -> "StormProfile":
         """Re-express the profile on a different timestep.
@@ -205,7 +263,38 @@ class StormProfile:
             InvalidParameterError: If the timestep is non-positive or does not
                 divide the duration.
         """
-        raise NotImplementedError
+        duration_min = self.duration_min
+        _steps_in_duration(duration_min, timestep_min, "StormProfile.resample")
+
+        cumulative = self.cumulative_fractions()
+        time_fraction = (0.0,) + tuple(
+            (i + 1) * self.timestep_min / duration_min for i in range(len(cumulative))
+        )
+        cumulative_fraction = (0.0,) + cumulative
+
+        resampled = profile_from_cumulative_curve(
+            time_fraction,
+            cumulative_fraction,
+            timestep_min,
+            duration_min,
+            kind=self.kind,
+            name=self.name,
+            source=self.source,
+        )
+        if self.peak_position is not None:
+            resampled = dataclasses.replace(resampled, peak_position=self.peak_position)
+        return resampled
+
+
+def _normalised_fractions(values: Sequence[float]) -> Tuple[float, ...]:
+    """Rescale a sequence of non-negative increments so it sums to exactly 1.0."""
+    total = sum(values)
+    if total <= 0:
+        raise InvalidParameterError(
+            "_normalised_fractions: increments must sum to a positive total, "
+            "got {0!r}".format(total)
+        )
+    return tuple(value / total for value in values)
 
 
 def alternating_block_profile(
@@ -246,7 +335,63 @@ def alternating_block_profile(
         IDFRangeError: If any sampled duration is outside the IDF's coverage --
             the storm is not silently truncated.
     """
-    raise NotImplementedError
+    n = _steps_in_duration(duration_min, timestep_min, "alternating_block_profile")
+    if not (0.0 <= peak_position <= 1.0):
+        raise InvalidParameterError(
+            "alternating_block_profile: peak_position must be within 0-1, "
+            "got {0!r}".format(peak_position)
+        )
+
+    cumulative_durations = [timestep_min * k for k in range(1, n + 1)]
+    cumulative_depths = [idf.depth_mm(d, return_period_yr) for d in cumulative_durations]
+
+    block_depths = [cumulative_depths[0]]
+    for k in range(1, n):
+        block_depths.append(cumulative_depths[k] - cumulative_depths[k - 1])
+
+    sorted_desc = sorted(block_depths, reverse=True)
+
+    peak_index = round(peak_position * (n - 1)) if n > 1 else 0
+    peak_index = max(0, min(n - 1, peak_index))
+
+    result: List[Optional[float]] = [None] * n
+    result[peak_index] = sorted_desc[0]
+
+    right_slots = list(range(peak_index + 1, n))
+    left_slots = list(range(peak_index - 1, -1, -1))
+
+    right_i = 0
+    left_i = 0
+    place_right_next = True
+    for value in sorted_desc[1:]:
+        placed = False
+        if place_right_next and right_i < len(right_slots):
+            result[right_slots[right_i]] = value
+            right_i += 1
+            placed = True
+        elif (not place_right_next) and left_i < len(left_slots):
+            result[left_slots[left_i]] = value
+            left_i += 1
+            placed = True
+        if not placed:
+            if right_i < len(right_slots):
+                result[right_slots[right_i]] = value
+                right_i += 1
+            elif left_i < len(left_slots):
+                result[left_slots[left_i]] = value
+                left_i += 1
+        place_right_next = not place_right_next
+
+    fractions = _normalised_fractions([v for v in result])  # type: ignore[arg-type]
+
+    return StormProfile(
+        kind=StormProfileKind.ALTERNATING_BLOCK,
+        timestep_min=timestep_min,
+        fractions=fractions,
+        name=name or "alternating block ({0} yr)".format(return_period_yr),
+        peak_position=peak_position,
+        source="idf:{0} @ {1} yr".format(idf.name or idf.source, return_period_yr),
+    )
 
 
 def scs_type_curve_profile(
@@ -270,7 +415,22 @@ def scs_type_curve_profile(
         InvalidParameterError: If ``kind`` is not an SCS curve or the timestep
             does not divide the duration.
     """
-    raise NotImplementedError
+    if kind not in SCS_CURVE_KINDS:
+        raise InvalidParameterError(
+            "scs_type_curve_profile: kind must be one of {0}, got {1!r}".format(
+                [k.value for k in SCS_CURVE_KINDS], kind
+            )
+        )
+    time_fraction, cumulative_fraction = load_scs_dimensionless_curve(kind)
+    return profile_from_cumulative_curve(
+        time_fraction,
+        cumulative_fraction,
+        timestep_min,
+        duration_min,
+        kind=kind,
+        name=kind.value,
+        source="SCS/NRCS TR-55 (1986) Appendix B 24-hour dimensionless distribution",
+    )
 
 
 def uniform_profile(duration_min: float, timestep_min: float) -> StormProfile:
@@ -284,7 +444,60 @@ def uniform_profile(duration_min: float, timestep_min: float) -> StormProfile:
         A :class:`StormProfile` of kind :attr:`StormProfileKind.UNIFORM` whose
         fractions are all ``timestep_min / duration_min``.
     """
-    raise NotImplementedError
+    n = _steps_in_duration(duration_min, timestep_min, "uniform_profile")
+    fractions = _normalised_fractions([1.0] * n)
+    return StormProfile(
+        kind=StormProfileKind.UNIFORM,
+        timestep_min=timestep_min,
+        fractions=fractions,
+        name="uniform",
+        peak_position=None,
+        source="",
+    )
+
+
+def _read_two_column_csv(path: PathLike, delimiter: str, caller: str) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    """Read a two-column ``x, y`` CSV, skipping a non-numeric header row."""
+    try:
+        with open(path, "r", newline="", encoding="utf-8") as handle:
+            reader = csv.reader(handle, delimiter=delimiter)
+            rows = [row for row in reader if row and any(cell.strip() for cell in row)]
+    except OSError as exc:
+        raise DataFormatError(
+            "{0}: could not read {1!r}: {2}".format(caller, path, exc)
+        )
+
+    if not rows:
+        raise DataFormatError("{0}: {1!r} has no data rows".format(caller, path))
+
+    first_cell = rows[0][0].strip()
+    try:
+        float(first_cell)
+    except ValueError:
+        rows = rows[1:]
+
+    if len(rows) < 2:
+        raise DataFormatError(
+            "{0}: {1!r} needs at least two data rows".format(caller, path)
+        )
+
+    x_values: List[float] = []
+    y_values: List[float] = []
+    for row in rows:
+        if len(row) < 2:
+            raise DataFormatError(
+                "{0}: row {1!r} of {2!r} needs two columns".format(caller, row, path)
+            )
+        try:
+            x_values.append(float(row[0]))
+            y_values.append(float(row[1]))
+        except ValueError as exc:
+            raise DataFormatError(
+                "{0}: could not parse row {1!r} of {2!r}: {3}".format(
+                    caller, row, path, exc
+                )
+            )
+    return tuple(x_values), tuple(y_values)
 
 
 def profile_from_csv(
@@ -319,7 +532,32 @@ def profile_from_csv(
             ascending, the depth column decreases, or the final cumulative
             fraction is not 1 within tolerance.
     """
-    raise NotImplementedError
+    if duration_min is None:
+        raise InsufficientDataError(
+            "profile_from_csv: duration_min is required to map the CSV's "
+            "dimensionless time axis onto absolute minutes; the caller must "
+            "supply the design event's duration"
+        )
+
+    time_fraction, cumulative_fraction = _read_two_column_csv(
+        path, delimiter, "profile_from_csv"
+    )
+    label = name or _path_stem(path)
+    return profile_from_cumulative_curve(
+        time_fraction,
+        cumulative_fraction,
+        timestep_min,
+        duration_min,
+        kind=StormProfileKind.USER_CSV,
+        name=label,
+        source=str(path),
+    )
+
+
+def _path_stem(path: PathLike) -> str:
+    base = os.path.basename(str(path))
+    stem, _ext = os.path.splitext(base)
+    return stem
 
 
 def profile_from_cumulative_curve(
@@ -354,7 +592,85 @@ def profile_from_cumulative_curve(
         DataFormatError: If the input curve is not monotonic or does not end
             at 1.
     """
-    raise NotImplementedError
+    if len(time_fraction) != len(cumulative_fraction):
+        raise DataFormatError(
+            "profile_from_cumulative_curve: time_fraction and "
+            "cumulative_fraction must be the same length ({0} vs {1})".format(
+                len(time_fraction), len(cumulative_fraction)
+            )
+        )
+    if len(time_fraction) < 2:
+        raise DataFormatError(
+            "profile_from_cumulative_curve: need at least two points on the "
+            "mass curve, got {0}".format(len(time_fraction))
+        )
+    for i in range(1, len(time_fraction)):
+        if time_fraction[i] <= time_fraction[i - 1]:
+            raise DataFormatError(
+                "profile_from_cumulative_curve: time_fraction must be "
+                "strictly ascending; {0!r} at index {1} is not greater than "
+                "{2!r}".format(time_fraction[i], i, time_fraction[i - 1])
+            )
+        if cumulative_fraction[i] < cumulative_fraction[i - 1]:
+            raise DataFormatError(
+                "profile_from_cumulative_curve: cumulative_fraction must be "
+                "non-decreasing; {0!r} at index {1} is less than {2!r}".format(
+                    cumulative_fraction[i], i, cumulative_fraction[i - 1]
+                )
+            )
+    if abs(time_fraction[0]) > 1e-6:
+        raise DataFormatError(
+            "profile_from_cumulative_curve: time_fraction must start at 0, "
+            "got {0!r}".format(time_fraction[0])
+        )
+    if abs(time_fraction[-1] - 1.0) > 1e-6:
+        raise DataFormatError(
+            "profile_from_cumulative_curve: time_fraction must end at 1, "
+            "got {0!r}".format(time_fraction[-1])
+        )
+    if abs(cumulative_fraction[-1] - 1.0) > 1e-6:
+        raise DataFormatError(
+            "profile_from_cumulative_curve: cumulative_fraction must end at "
+            "1, got {0!r}".format(cumulative_fraction[-1])
+        )
+
+    n = _steps_in_duration(duration_min, timestep_min, "profile_from_cumulative_curve")
+    times_abs = [t * duration_min for t in time_fraction]
+
+    def _interpolate(query_min: float) -> float:
+        if query_min <= times_abs[0]:
+            return cumulative_fraction[0]
+        if query_min >= times_abs[-1]:
+            return cumulative_fraction[-1]
+        lo, hi = 0, len(times_abs) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if times_abs[mid] <= query_min:
+                lo = mid
+            else:
+                hi = mid
+        span = times_abs[hi] - times_abs[lo]
+        if span == 0:
+            return cumulative_fraction[lo]
+        weight = (query_min - times_abs[lo]) / span
+        return cumulative_fraction[lo] + weight * (
+            cumulative_fraction[hi] - cumulative_fraction[lo]
+        )
+
+    grid_cumulative = [_interpolate(step * timestep_min) for step in range(n + 1)]
+    increments = [
+        grid_cumulative[i + 1] - grid_cumulative[i] for i in range(n)
+    ]
+    fractions = _normalised_fractions(increments)
+
+    return StormProfile(
+        kind=kind,
+        timestep_min=timestep_min,
+        fractions=fractions,
+        name=name,
+        peak_position=None,
+        source=source,
+    )
 
 
 def load_scs_dimensionless_curve(
@@ -377,7 +693,61 @@ def load_scs_dimensionless_curve(
         InvalidParameterError: If ``kind`` is not an SCS curve.
         DataFormatError: If the shipped file is missing or malformed.
     """
-    raise NotImplementedError
+    if kind not in SCS_CURVE_KINDS:
+        raise InvalidParameterError(
+            "load_scs_dimensionless_curve: kind must be one of {0}, got "
+            "{1!r}".format([k.value for k in SCS_CURVE_KINDS], kind)
+        )
+
+    resource_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "resources",
+        _SCS_RESOURCE_FILENAME,
+    )
+
+    try:
+        with open(resource_path, "r", newline="", encoding="utf-8") as handle:
+            lines = [line for line in handle if not line.lstrip().startswith("#")]
+            reader = csv.reader(lines)
+            rows = [row for row in reader if row and any(cell.strip() for cell in row)]
+    except OSError as exc:
+        raise DataFormatError(
+            "load_scs_dimensionless_curve: could not read {0!r}: {1}".format(
+                resource_path, exc
+            )
+        )
+
+    if len(rows) < 2:
+        raise DataFormatError(
+            "load_scs_dimensionless_curve: {0!r} has no data rows".format(
+                resource_path
+            )
+        )
+
+    header, data_rows = rows[0], rows[1:]
+    try:
+        column_index = header.index(kind.value)
+    except ValueError:
+        raise DataFormatError(
+            "load_scs_dimensionless_curve: {0!r} has no column named "
+            "{1!r}".format(resource_path, kind.value)
+        )
+
+    time_fraction: List[float] = []
+    cumulative_fraction: List[float] = []
+    for row in data_rows:
+        try:
+            time_hr = float(row[0])
+            value = float(row[column_index])
+        except (ValueError, IndexError) as exc:
+            raise DataFormatError(
+                "load_scs_dimensionless_curve: could not parse row {0!r} of "
+                "{1!r}: {2}".format(row, resource_path, exc)
+            )
+        time_fraction.append(time_hr / 24.0)
+        cumulative_fraction.append(value)
+
+    return tuple(time_fraction), tuple(cumulative_fraction)
 
 
 def validate_profile(
@@ -396,4 +766,27 @@ def validate_profile(
     Raises:
         DataFormatError: On the first check that fails.
     """
-    raise NotImplementedError
+    if profile.n_steps < 1:
+        raise DataFormatError("validate_profile: profile has no ordinates")
+    if profile.timestep_min <= 0:
+        raise DataFormatError(
+            "validate_profile: timestep_min must be positive, got "
+            "{0!r}".format(profile.timestep_min)
+        )
+    for i, fraction in enumerate(profile.fractions):
+        if fraction < 0:
+            raise DataFormatError(
+                "validate_profile: fraction at index {0} is negative: "
+                "{1!r}".format(i, fraction)
+            )
+    total = sum(profile.fractions)
+    if abs(total - 1.0) > tolerance:
+        raise DataFormatError(
+            "validate_profile: fractions sum to {0!r}, expected 1.0 within "
+            "{1!r}".format(total, tolerance)
+        )
+    if profile.peak_position is not None and not (0.0 <= profile.peak_position <= 1.0):
+        raise DataFormatError(
+            "validate_profile: peak_position must be within 0-1, got "
+            "{0!r}".format(profile.peak_position)
+        )

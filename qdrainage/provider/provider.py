@@ -16,6 +16,10 @@ from qgis.core import QgsProcessingAlgorithm, QgsProcessingProvider
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
+from .depression_mask import DepressionMaskAlgorithm
+from .fill_depressions import FillDepressionsAlgorithm
+from .flow_accumulation import D8FlowAccumulationAlgorithm
+from .flow_direction import D8FlowDirectionAlgorithm
 from .rational_peak import RationalPeakFlowAlgorithm
 
 __all__ = ["QDrainageProvider"]
@@ -57,11 +61,17 @@ class QDrainageProvider(QgsProcessingProvider):
     def loadAlgorithms(self) -> None:
         """Register every QDrainage algorithm with this provider.
 
-        Task 2.2 adds exactly one: :class:`RationalPeakFlowAlgorithm`. Later
-        tasks (3.2, 4.3, 5.2) append their algorithms here without changing
-        anything above this method.
+        Task 2.2 added :class:`RationalPeakFlowAlgorithm`. Task 3.2 appends
+        the four terrain algorithms. Later tasks (4.3, 5.2) append their
+        algorithms here without changing anything above this method.
         """
-        algorithms: List[QgsProcessingAlgorithm] = [RationalPeakFlowAlgorithm()]
+        algorithms: List[QgsProcessingAlgorithm] = [
+            RationalPeakFlowAlgorithm(),
+            FillDepressionsAlgorithm(),
+            D8FlowDirectionAlgorithm(),
+            D8FlowAccumulationAlgorithm(),
+            DepressionMaskAlgorithm(),
+        ]
         for algorithm in algorithms:
             self.addAlgorithm(algorithm)
 

@@ -11,6 +11,12 @@ authors = [
     {name = "Inflow Team"}
 ]
 license = {text = "GPL-2.0-or-later"}
+# qdrainage.terrain works on grids of tens of millions of cells and needs
+# NumPy; QGIS bundles it, so this adds nothing to a plugin install. Nothing
+# else in the package depends on it -- qdrainage.hydrology stays pure Python.
+dependencies = [
+    "numpy>=1.20",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

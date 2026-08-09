@@ -227,7 +227,12 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 
 ## Phase 4 — Catchments and parameters
 
-### Task 4.1 [model: claude-sonnet-5 | effort: high]
+### Task 4.1 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-09 (pure logic verified; QGIS parts NOT run)
+
+> **Verified independently:** polygon area and intersection exact; edge-touching polygons give zero overlap and are excluded; `coverage_diagnostic` reports over-coverage unclamped (200% for two overlapping catchments on a 100 m2 DEM) rather than hiding it; `gui.geometry` and `gui.workflow` import in a bare interpreter while `gui.dock` correctly requires QGIS. **568 tests.**
+> **As built:** the testable logic lives in `qdrainage/gui/geometry.py` (shoelace area, Sutherland-Hodgman intersection — exact when either polygon is convex, documented approximation for concave-vs-concave) and `qdrainage/gui/workflow.py` (`WorkflowStep`, `ModelState`, `compute_step_statuses`). `DEFINE_CATCHMENTS` gates on `dem_registered` only, not `terrain_derived`, since manual drawing is the primary path. `BlockedReason` is an enum rather than a formatted string so the dock maps each to its own literal `self.tr()` call.
+> **NOT executed:** dock opening in QGIS, drawing producing a visible GeoPackage row, the overlap warning appearing on the message bar, map-tool activation/cursor behaviour. Deferred to manual testing and 6.3.
+
 **Context:** Urban catchments follow kerbs, roofs and gully positions rather than terrain divides, which is exactly why practitioners draw them by hand. Manual drawing is therefore the primary path, not a fallback.
 **Inputs:** `qdrainage/model/gpkg.py` (2.1); `qdrainage/gui/` stub.
 **Work:** Build the QDrainage dock widget (`QDockWidget`, constructed in Python rather than from a `.ui` file) with the workflow ordering: register DEM → derive terrain → define catchments → assign parameters → assign rainfall → run → results. Implement a `QgsMapTool` for drawing a catchment polygon that writes directly into the model GeoPackage's `catchments` layer. Implement **overlap detection that warns but never blocks**, and a coverage diagnostic reporting total catchment area against DEM area. Wrap every user-facing string in `self.tr()`.

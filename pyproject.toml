@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qdrainage"
+version = "0.1.0"
+description = "A QGIS plugin for sustainable drainage system design and analysis"
+requires-python = ">=3.9"
+authors = [
+    {name = "Inflow Team"}
+]
+license = {text = "GPL-2.0-or-later"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,16 @@
+[general]
+name=QDrainage
+qgisMinimumVersion=3.40
+description=SuDS design and urban drainage modelling — flow direction, catchment delineation, Rational and SCS-CN peak flows and hydrographs
+version=0.1.0
+author=QDrainage contributors
+email=7pka111223@gmail.com
+repository=https://github.com/7pka111223-jpg/Inflow.ai
+tracker=https://github.com/7pka111223-jpg/Inflow.ai/issues
+homepage=https://github.com/7pka111223-jpg/Inflow.ai
+category=Plugins
+icon=resources/icons/qdrainage.png
+experimental=True
+hasProcessingProvider=yes
+tags=hydrology,drainage,SuDS,catchment,rainfall,runoff
+changelog=

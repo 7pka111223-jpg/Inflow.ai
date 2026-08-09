@@ -1,0 +1,2 @@
+def classFactory(iface):
+    pass

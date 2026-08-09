@@ -6,13 +6,13 @@ from pathlib import Path
 
 
 def test_hydrology_terrain_subprocess_import():
-    """Test that hydrology and terrain modules can be imported in a subprocess."""
+    """Test that hydrology, terrain and model modules can be imported in a subprocess."""
     repo_root = Path(__file__).parent.parent
     env = os.environ.copy()
     env["PYTHONPATH"] = str(repo_root)
 
     result = subprocess.run(
-        [sys.executable, "-c", "import qdrainage.hydrology, qdrainage.terrain"],
+        [sys.executable, "-c", "import qdrainage.hydrology, qdrainage.terrain, qdrainage.model"],
         cwd=str(repo_root),
         env=env,
         capture_output=True,
@@ -24,7 +24,7 @@ def test_hydrology_terrain_subprocess_import():
 
 def test_no_qgis_imports_in_hydrology_terrain():
     """
-    Test that no .py files under hydrology/ or terrain/ import QGIS or PyQt modules.
+    Test that no .py files under hydrology/, terrain/ or model/ import QGIS or PyQt modules.
 
     Checks for top-level imports of:
     - qgis
@@ -36,10 +36,11 @@ def test_no_qgis_imports_in_hydrology_terrain():
     repo_root = Path(__file__).parent.parent
     hydrology_dir = repo_root / "qdrainage" / "hydrology"
     terrain_dir = repo_root / "qdrainage" / "terrain"
+    model_dir = repo_root / "qdrainage" / "model"
 
     violations = []
 
-    for search_dir in [hydrology_dir, terrain_dir]:
+    for search_dir in [hydrology_dir, terrain_dir, model_dir]:
         if not search_dir.exists():
             continue
 

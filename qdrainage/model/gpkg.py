@@ -1,0 +1,1490 @@
+"""The model GeoPackage: creation, migration and row-level access.
+
+A QDrainage model lives in a single ``.gpkg`` file so it is inspectable in
+QGIS, editable, versionable and shareable. This module owns that file end to
+end: it lays down the OGC GeoPackage container tables
+(``gpkg_spatial_ref_sys``, ``gpkg_contents``, ``gpkg_geometry_columns``), the
+application tables listed below, a small binary geometry codec, and a
+migration framework keyed on ``meta.schema_version``.
+
+Application tables
+-------------------
+
+* ``meta`` -- one row: ``schema_version``, ``dem_path``, ``dem_hash``,
+  ``created_at``, ``crs``.
+* ``catchments`` (polygon) -- geometry-derived and user-assigned parameters,
+  the plain mirror of :class:`~qdrainage.hydrology.catchment.Catchment`.
+* ``connections`` (line) -- ``from_type``/``from_id`` to ``to_type``/``to_id``,
+  a polymorphic edge between a catchment and a stormwater control.
+* ``sw_controls`` (point) -- ``control_type`` plus a depth-area table as JSON.
+* ``idf_curves``, ``storm_profiles`` -- generic JSON-payload rainfall tables;
+  task 5.1 owns their detailed shape.
+* ``scenarios`` -- one row per
+  :class:`~qdrainage.hydrology.scenario.Scenario`, its ``to_dict()`` fields as
+  columns plus a stored ``fingerprint``.
+* ``runs`` -- one row per :class:`~qdrainage.hydrology.results.RunResult`.
+* ``hydrographs`` (long format) -- one row per
+  :class:`~qdrainage.hydrology.results.HydrographRow`.
+
+Boundaries
+----------
+
+**Standard library only.** ``sqlite3``, ``json``, ``hashlib``, ``struct``,
+``datetime``, ``re``. No QGIS, no Qt, no OGR/GDAL, no NumPy -- this module
+must import in a bare interpreter exactly like ``qdrainage.hydrology``.
+``tests/test_no_qgis_imports.py`` enforces it.
+
+**No geometry library.** Point, LineString and Polygon are encoded by hand as
+GeoPackage binary geometry (a small header wrapping a WKB payload) --
+:func:`encode_point`, :func:`encode_linestring`, :func:`encode_polygon` and
+:func:`decode_geometry`.
+
+**Environment note.** This module was written and verified with
+:mod:`sqlite3` alone -- the execution environment that built it has no QGIS,
+GDAL/OGR or fiona. The acceptance criteria therefore check GeoPackage
+*structural* conformance directly against the SQLite tables (application_id,
+user_version, the three ``gpkg_*`` tables, ``gpkg_contents`` /
+``gpkg_geometry_columns`` registration) rather than an ``ogrinfo`` or
+``fiona`` round-trip. That external-tool round-trip is deferred to task
+6.3's ``qgis/qgis:release-3_40`` Docker CI job.
+
+**CRS.** v1 accepts only ``"EPSG:<code>"`` strings, since deriving a full WKT
+definition needs a CRS library this package deliberately does not depend on.
+``gpkg_spatial_ref_sys.definition`` is written as the literal ``"undefined"``
+for that entry; QGIS resolves the real definition from the EPSG code when it
+opens the file. The two spec-mandated rows (srs_id -1 and 0) are always
+present.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import sqlite3
+import struct
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from ..hydrology.catchment import Catchment, Point2D
+from ..hydrology.results import HydrographRow
+from ..hydrology.scenario import Scenario
+from ..hydrology.tc import TcMethod
+
+__all__ = [
+    # errors
+    "ModelError",
+    "SchemaVersionError",
+    "MigrationError",
+    "GeometryError",
+    # constants
+    "GPKG_APPLICATION_ID",
+    "GPKG_USER_VERSION",
+    "CURRENT_SCHEMA_VERSION",
+    "SPATIAL_TABLES",
+    "ATTRIBUTE_TABLES",
+    "MIGRATIONS",
+    # enums
+    "ConnectionEndpointType",
+    "ControlType",
+    # geometry codec
+    "Coordinate",
+    "Ring",
+    "encode_point",
+    "encode_linestring",
+    "encode_polygon",
+    "decode_geometry",
+    # migration machinery
+    "apply_migrations",
+    # main entry point
+    "ModelGeoPackage",
+]
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+#
+# This module lives outside qdrainage.hydrology, so its errors are not forced
+# into HydrologyError's hierarchy -- a model-file problem (a corrupt
+# GeoPackage, an unreadable schema version, a malformed geometry blob) is a
+# different kind of failure than a hydrology calculation being asked for a
+# physically invalid input. All of them derive from ModelError so a caller can
+# catch one class, the same shape as HydrologyError in
+# qdrainage.hydrology.errors.
+
+
+class ModelError(Exception):
+    """Base class for every error raised by :mod:`qdrainage.model.gpkg`."""
+
+
+class SchemaVersionError(ModelError):
+    """The file's ``meta.schema_version`` cannot be opened by this build.
+
+    Raised for a version newer than :data:`CURRENT_SCHEMA_VERSION` (a newer
+    QDrainage wrote this file) or for a version older than
+    :data:`CURRENT_SCHEMA_VERSION` with no migration path registered to reach
+    it. Never raised after partially rewriting the file -- the version check
+    happens before any migration is attempted.
+    """
+
+
+class MigrationError(ModelError):
+    """A registered migration failed to apply.
+
+    The migration ran inside a transaction that is rolled back before this is
+    raised, so the file's ``schema_version`` is left exactly as it was found.
+    """
+
+
+class GeometryError(ModelError):
+    """A geometry blob is not valid GeoPackage binary geometry."""
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+GPKG_APPLICATION_ID = 0x47504B47
+"""SQLite ``application_id`` mandated for a GeoPackage: the ASCII bytes
+``GPKG`` read as a big-endian 32-bit integer."""
+
+GPKG_USER_VERSION = 10300
+"""SQLite ``user_version`` encoding GeoPackage version 1.3.0 as ``MMmmPP``."""
+
+CURRENT_SCHEMA_VERSION = 1
+"""The ``meta.schema_version`` this build writes and expects to open.
+
+There is exactly one version so far; see :data:`MIGRATIONS`.
+"""
+
+_GEOMETRY_MAGIC = b"GP"
+
+_UNDEFINED_CARTESIAN_SRS_ID = -1
+_UNDEFINED_GEOGRAPHIC_SRS_ID = 0
+
+SPATIAL_TABLES = ("catchments", "connections", "sw_controls")
+"""Feature tables -- registered in ``gpkg_contents`` with
+``data_type='features'`` and in ``gpkg_geometry_columns``."""
+
+ATTRIBUTE_TABLES = (
+    "meta",
+    "idf_curves",
+    "storm_profiles",
+    "scenarios",
+    "runs",
+    "hydrographs",
+)
+"""Non-spatial tables -- registered in ``gpkg_contents`` with
+``data_type='attributes'``."""
+
+
+class ConnectionEndpointType:
+    """String constants for ``connections.from_type`` / ``to_type``.
+
+    Not an :class:`enum.Enum` on purpose: these values gate which of two
+    tables (``catchments`` or ``sw_controls``) a polymorphic foreign key
+    points into, and are used directly as SQL literals in the trigger bodies
+    built by :func:`_schema_sql`.
+    """
+
+    CATCHMENT = "catchment"
+    CONTROL = "control"
+
+    ALL = (CATCHMENT, CONTROL)
+
+
+from enum import Enum
+
+
+class ControlType(str, Enum):
+    """Stormwater control kinds recorded on ``sw_controls.control_type``.
+
+    v1's set; task 6.1 (stormwater controls, connectivity, TR-55 storage) may
+    extend it but should not remove a value already written to a file.
+    """
+
+    POND = "pond"
+    SWALE = "swale"
+    SOAKAWAY = "soakaway"
+    TANK = "tank"
+    PERMEABLE_PAVEMENT = "permeable_pavement"
+    OTHER = "other"
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _now_iso() -> str:
+    """Current UTC time as an ISO-8601 string, matching
+    :func:`qdrainage.hydrology.results.new_run_id`'s timestamp convention."""
+    return (
+        datetime.datetime.now(datetime.timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _parse_epsg(crs: str) -> int:
+    """Extract the numeric code from an ``"EPSG:<code>"`` string.
+
+    Raises:
+        ModelError: If ``crs`` is not in that exact form.
+    """
+    match = re.fullmatch(r"EPSG:(\d+)", crs.strip(), re.IGNORECASE)
+    if not match:
+        raise ModelError(
+            "only 'EPSG:<code>' CRS strings are supported in v1, got "
+            "{0!r}".format(crs)
+        )
+    return int(match.group(1))
+
+
+def _bool_to_int(value: bool) -> int:
+    return 1 if value else 0
+
+
+def _int_to_bool(value: Optional[int]) -> bool:
+    return bool(value)
+
+
+# ---------------------------------------------------------------------------
+# Geometry codec: GeoPackage binary geometry (a header) around WKB (the body)
+# ---------------------------------------------------------------------------
+#
+# Header layout (little-endian throughout, per the flags byte we always
+# write):
+#   bytes 0-1   magic "GP"
+#   byte  2     version (0)
+#   byte  3     flags: bit0=1 (little-endian header fields),
+#               bits1-3 = envelope indicator (0 = none, 1 = minx,maxx,miny,maxy)
+#   bytes 4-7   srs_id, int32
+#   [bytes 8-39 envelope, 4 doubles, only when the indicator is 1]
+# followed immediately by a standard ISO WKB payload (byte-order marker,
+# geometry type, coordinates) for POINT (1), LINESTRING (2) or POLYGON (3).
+# Z/M and multi-part geometries are out of scope for v1 -- QDrainage only
+# ever stores 2D single-part features.
+
+Coordinate = Tuple[float, float]
+Ring = Sequence[Coordinate]
+
+_WKB_POINT = 1
+_WKB_LINESTRING = 2
+_WKB_POLYGON = 3
+
+_ENVELOPE_BYTE_LENGTH = {0: 0, 1: 32, 2: 48, 3: 48, 4: 64}
+
+
+def _ring_bounds(coords: Iterable[Coordinate]) -> Tuple[float, float, float, float]:
+    xs = [c[0] for c in coords]
+    ys = [c[1] for c in coords]
+    return min(xs), max(xs), min(ys), max(ys)
+
+
+def _pack_header(srs_id: int, envelope: Optional[Tuple[float, float, float, float]]) -> bytes:
+    flags = 0b00000001  # little-endian header fields
+    if envelope is not None:
+        flags |= 0b00000010  # envelope indicator = 1
+    header = bytearray()
+    header += _GEOMETRY_MAGIC
+    header += bytes([0])  # version
+    header += bytes([flags])
+    header += struct.pack("<i", srs_id)
+    if envelope is not None:
+        header += struct.pack("<4d", *envelope)
+    return bytes(header)
+
+
+def _pack_point_wkb(x: float, y: float) -> bytes:
+    return struct.pack("<BIdd", 1, _WKB_POINT, x, y)
+
+
+def _pack_linestring_wkb(coords: Sequence[Coordinate]) -> bytes:
+    body = bytearray(struct.pack("<BII", 1, _WKB_LINESTRING, len(coords)))
+    for x, y in coords:
+        body += struct.pack("<dd", x, y)
+    return bytes(body)
+
+
+def _pack_polygon_wkb(rings: Sequence[Ring]) -> bytes:
+    body = bytearray(struct.pack("<BII", 1, _WKB_POLYGON, len(rings)))
+    for ring in rings:
+        body += struct.pack("<I", len(ring))
+        for x, y in ring:
+            body += struct.pack("<dd", x, y)
+    return bytes(body)
+
+
+def encode_point(x: float, y: float, srs_id: int) -> bytes:
+    """Encode one coordinate pair as a GeoPackage Point geometry blob."""
+    return _pack_header(srs_id, None) + _pack_point_wkb(x, y)
+
+
+def encode_linestring(coords: Sequence[Coordinate], srs_id: int) -> bytes:
+    """Encode a vertex sequence as a GeoPackage LineString geometry blob.
+
+    Raises:
+        GeometryError: If fewer than two vertices are given.
+    """
+    if len(coords) < 2:
+        raise GeometryError(
+            "encode_linestring: a line needs at least 2 vertices, got "
+            "{0}".format(len(coords))
+        )
+    envelope = _ring_bounds(coords)
+    return _pack_header(srs_id, envelope) + _pack_linestring_wkb(coords)
+
+
+def encode_polygon(rings: Sequence[Ring], srs_id: int) -> bytes:
+    """Encode a ring sequence as a GeoPackage Polygon geometry blob.
+
+    Args:
+        rings: The exterior ring first, then any interior (hole) rings. Each
+            ring is a sequence of ``(x, y)`` vertices; QDrainage does not
+            require the closing vertex to be repeated or omitted consistently
+            -- whatever is passed in is what round-trips back out.
+        srs_id: The GeoPackage spatial reference id to stamp on the header.
+
+    Raises:
+        GeometryError: If ``rings`` is empty or a ring has fewer than 3
+            vertices.
+    """
+    if not rings:
+        raise GeometryError("encode_polygon: a polygon needs at least one ring")
+    for ring in rings:
+        if len(ring) < 3:
+            raise GeometryError(
+                "encode_polygon: a ring needs at least 3 vertices, got "
+                "{0}".format(len(ring))
+            )
+    envelope = _ring_bounds(rings[0])
+    return _pack_header(srs_id, envelope) + _pack_polygon_wkb(rings)
+
+
+def decode_geometry(blob: bytes) -> Tuple[str, Any, int]:
+    """Decode a GeoPackage binary geometry blob.
+
+    Args:
+        blob: Bytes read from a geometry column.
+
+    Returns:
+        ``(kind, value, srs_id)`` where ``kind`` is ``"POINT"``,
+        ``"LINESTRING"`` or ``"POLYGON"`` and ``value`` is, respectively, an
+        ``(x, y)`` tuple, a list of ``(x, y)`` tuples, or a list of rings
+        (each a list of ``(x, y)`` tuples).
+
+    Raises:
+        GeometryError: If the blob is too short, the magic bytes are wrong,
+            or the WKB geometry type is not one of the three v1 supports.
+    """
+    if len(blob) < 8 or blob[0:2] != _GEOMETRY_MAGIC:
+        raise GeometryError("decode_geometry: missing GeoPackage geometry magic 'GP'")
+
+    flags = blob[3]
+    header_little_endian = bool(flags & 0b1)
+    header_endian = "<" if header_little_endian else ">"
+    envelope_indicator = (flags >> 1) & 0b111
+    if envelope_indicator not in _ENVELOPE_BYTE_LENGTH:
+        raise GeometryError(
+            "decode_geometry: unrecognised envelope indicator "
+            "{0}".format(envelope_indicator)
+        )
+
+    srs_id = struct.unpack_from(header_endian + "i", blob, 4)[0]
+    offset = 8 + _ENVELOPE_BYTE_LENGTH[envelope_indicator]
+
+    kind, value = _unpack_wkb(blob, offset)
+    return kind, value, srs_id
+
+
+def _unpack_wkb(data: bytes, offset: int) -> Tuple[str, Any]:
+    byte_order = data[offset]
+    endian = "<" if byte_order == 1 else ">"
+    geom_type = struct.unpack_from(endian + "I", data, offset + 1)[0]
+    cursor = offset + 5
+
+    if geom_type == _WKB_POINT:
+        x, y = struct.unpack_from(endian + "dd", data, cursor)
+        return "POINT", (x, y)
+
+    if geom_type == _WKB_LINESTRING:
+        count = struct.unpack_from(endian + "I", data, cursor)[0]
+        cursor += 4
+        coords = []
+        for _ in range(count):
+            x, y = struct.unpack_from(endian + "dd", data, cursor)
+            coords.append((x, y))
+            cursor += 16
+        return "LINESTRING", coords
+
+    if geom_type == _WKB_POLYGON:
+        ring_count = struct.unpack_from(endian + "I", data, cursor)[0]
+        cursor += 4
+        rings = []
+        for _ in range(ring_count):
+            vertex_count = struct.unpack_from(endian + "I", data, cursor)[0]
+            cursor += 4
+            ring = []
+            for _ in range(vertex_count):
+                x, y = struct.unpack_from(endian + "dd", data, cursor)
+                ring.append((x, y))
+                cursor += 16
+            rings.append(ring)
+        return "POLYGON", rings
+
+    raise GeometryError(
+        "decode_geometry: unsupported WKB geometry type {0} (v1 supports "
+        "Point=1, LineString=2, Polygon=3)".format(geom_type)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Schema DDL
+# ---------------------------------------------------------------------------
+
+
+def _schema_sql(srs_id: int) -> str:
+    """The full DDL for a freshly created model GeoPackage at schema v1."""
+    connection_endpoint_checks = "', '".join(ConnectionEndpointType.ALL)
+
+    trigger_bodies = []
+    for column, other in (("from", "to"), ("to", "from")):
+        for endpoint_type, table in (
+            (ConnectionEndpointType.CATCHMENT, "catchments"),
+            (ConnectionEndpointType.CONTROL, "sw_controls"),
+        ):
+            for verb in ("INSERT", "UPDATE"):
+                trigger_bodies.append(
+                    """
+                    CREATE TRIGGER trg_connections_{column}_{endpoint_type}_{verb_lower}
+                    BEFORE {verb} ON connections
+                    WHEN NEW.{column}_type = '{endpoint_type}'
+                    BEGIN
+                        SELECT RAISE(ABORT, 'connections.{column}_id references a nonexistent {endpoint_type}')
+                        WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE id = NEW.{column}_id);
+                    END;
+                    """.format(
+                        column=column,
+                        endpoint_type=endpoint_type,
+                        table=table,
+                        verb=verb,
+                        verb_lower=verb.lower(),
+                    )
+                )
+    connection_triggers = "\n".join(trigger_bodies)
+
+    return """
+    -- ------------------------------------------------------------------
+    -- GeoPackage container tables (OGC GeoPackage 1.3, clause 1.1.2)
+    -- ------------------------------------------------------------------
+    CREATE TABLE gpkg_spatial_ref_sys (
+        srs_name TEXT NOT NULL,
+        srs_id INTEGER NOT NULL PRIMARY KEY,
+        organization TEXT NOT NULL,
+        organization_coordsys_id INTEGER NOT NULL,
+        definition TEXT NOT NULL,
+        description TEXT
+    );
+
+    CREATE TABLE gpkg_contents (
+        table_name TEXT NOT NULL PRIMARY KEY,
+        data_type TEXT NOT NULL,
+        identifier TEXT UNIQUE,
+        description TEXT DEFAULT '',
+        last_change TEXT NOT NULL,
+        min_x DOUBLE,
+        min_y DOUBLE,
+        max_x DOUBLE,
+        max_y DOUBLE,
+        srs_id INTEGER,
+        CONSTRAINT fk_gc_r_srs_id FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id)
+    );
+
+    CREATE TABLE gpkg_geometry_columns (
+        table_name TEXT NOT NULL,
+        column_name TEXT NOT NULL,
+        geometry_type_name TEXT NOT NULL,
+        srs_id INTEGER NOT NULL,
+        z TINYINT NOT NULL,
+        m TINYINT NOT NULL,
+        CONSTRAINT pk_geom_cols PRIMARY KEY (table_name, column_name),
+        CONSTRAINT uk_gc_table_name UNIQUE (table_name),
+        CONSTRAINT fk_gc_tn FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name),
+        CONSTRAINT fk_gc_srs FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys(srs_id)
+    );
+
+    -- ------------------------------------------------------------------
+    -- meta: one singleton row
+    -- ------------------------------------------------------------------
+    CREATE TABLE meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        schema_version INTEGER NOT NULL,
+        dem_path TEXT,
+        dem_hash TEXT,
+        created_at TEXT NOT NULL,
+        crs TEXT NOT NULL
+    );
+
+    -- ------------------------------------------------------------------
+    -- catchments (polygon)
+    -- ------------------------------------------------------------------
+    CREATE TABLE catchments (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        geom BLOB NOT NULL,
+        area_m2 REAL,
+        perimeter_m REAL,
+        centroid_x REAL,
+        centroid_y REAL,
+        mean_elev REAL,
+        mean_slope REAL,
+        longest_flow_path_m REAL,
+        path_slope_1085 REAL,
+        tc_minutes REAL,
+        tc_method TEXT,
+        cn REAL,
+        runoff_coefficient REAL,
+        outlet_x REAL,
+        outlet_y REAL,
+        params_stale INTEGER NOT NULL DEFAULT 0
+    );
+
+    -- ------------------------------------------------------------------
+    -- connections (line): polymorphic edge, catchment <-> control
+    -- ------------------------------------------------------------------
+    CREATE TABLE connections (
+        id TEXT PRIMARY KEY,
+        geom BLOB NOT NULL,
+        from_type TEXT NOT NULL CHECK (from_type IN ('{connection_endpoint_checks}')),
+        from_id TEXT NOT NULL,
+        to_type TEXT NOT NULL CHECK (to_type IN ('{connection_endpoint_checks}')),
+        to_id TEXT NOT NULL
+    );
+
+    {connection_triggers}
+
+    -- ------------------------------------------------------------------
+    -- sw_controls (point)
+    -- ------------------------------------------------------------------
+    CREATE TABLE sw_controls (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        geom BLOB NOT NULL,
+        control_type TEXT NOT NULL,
+        depth_area_table_json TEXT NOT NULL DEFAULT '[]'
+    );
+
+    -- ------------------------------------------------------------------
+    -- idf_curves / storm_profiles: generic JSON-payload tables
+    -- ------------------------------------------------------------------
+    CREATE TABLE idf_curves (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT '',
+        data_json TEXT NOT NULL
+    );
+
+    CREATE TABLE storm_profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        timestep_min REAL,
+        data_json TEXT NOT NULL
+    );
+
+    -- ------------------------------------------------------------------
+    -- scenarios: Scenario.to_dict() fields as columns, plus fingerprint
+    -- ------------------------------------------------------------------
+    CREATE TABLE scenarios (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        method TEXT NOT NULL,
+        tc_method TEXT NOT NULL,
+        min_tc_minutes REAL NOT NULL,
+        ia_formulation TEXT NOT NULL,
+        amc TEXT NOT NULL,
+        apply_amc_conversion INTEGER NOT NULL,
+        peak_rate_factor REAL NOT NULL,
+        idf_id TEXT NOT NULL,
+        storm_profile_kind TEXT NOT NULL,
+        peak_position REAL NOT NULL,
+        user_profile_path TEXT,
+        default_climate_uplift REAL NOT NULL,
+        timestep_min REAL,
+        timestep_fraction REAL NOT NULL,
+        created_at_utc TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        extras_json TEXT NOT NULL DEFAULT '{{}}',
+        fingerprint TEXT NOT NULL
+    );
+
+    -- ------------------------------------------------------------------
+    -- runs
+    -- ------------------------------------------------------------------
+    CREATE TABLE runs (
+        id TEXT PRIMARY KEY,
+        scenario_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        return_periods_json TEXT NOT NULL,
+        idf_name TEXT NOT NULL DEFAULT '',
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        FOREIGN KEY (scenario_id) REFERENCES scenarios(id)
+    );
+
+    -- ------------------------------------------------------------------
+    -- hydrographs (long format)
+    -- ------------------------------------------------------------------
+    CREATE TABLE hydrographs (
+        run_id TEXT NOT NULL,
+        catchment_id TEXT NOT NULL,
+        return_period_yr REAL NOT NULL,
+        t_seconds REAL NOT NULL,
+        q_cumecs REAL NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES runs(id),
+        UNIQUE (run_id, catchment_id, return_period_yr, t_seconds)
+    );
+
+    -- ------------------------------------------------------------------
+    -- gpkg_spatial_ref_sys: the two mandated rows plus the model's own
+    -- ------------------------------------------------------------------
+    INSERT INTO gpkg_spatial_ref_sys
+        (srs_name, srs_id, organization, organization_coordsys_id, definition, description)
+    VALUES
+        ('Undefined cartesian SRS', -1, 'NONE', -1, 'undefined', 'Undefined cartesian coordinate reference system'),
+        ('Undefined geographic SRS', 0, 'NONE', 0, 'undefined', 'Undefined geographic coordinate reference system');
+
+    INSERT INTO gpkg_spatial_ref_sys
+        (srs_name, srs_id, organization, organization_coordsys_id, definition, description)
+    VALUES
+        ('{srs_name}', {srs_id}, 'EPSG', {srs_id}, 'undefined', 'Model CRS; resolved by EPSG code');
+
+    -- ------------------------------------------------------------------
+    -- gpkg_contents / gpkg_geometry_columns registration
+    -- ------------------------------------------------------------------
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change, srs_id)
+    VALUES ('catchments', 'features', 'catchments', '{now}', {srs_id});
+    INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m)
+    VALUES ('catchments', 'geom', 'POLYGON', {srs_id}, 0, 0);
+
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change, srs_id)
+    VALUES ('connections', 'features', 'connections', '{now}', {srs_id});
+    INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m)
+    VALUES ('connections', 'geom', 'LINESTRING', {srs_id}, 0, 0);
+
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change, srs_id)
+    VALUES ('sw_controls', 'features', 'sw_controls', '{now}', {srs_id});
+    INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m)
+    VALUES ('sw_controls', 'geom', 'POINT', {srs_id}, 0, 0);
+
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+    VALUES ('meta', 'attributes', 'meta', '{now}');
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+    VALUES ('idf_curves', 'attributes', 'idf_curves', '{now}');
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+    VALUES ('storm_profiles', 'attributes', 'storm_profiles', '{now}');
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+    VALUES ('scenarios', 'attributes', 'scenarios', '{now}');
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+    VALUES ('runs', 'attributes', 'runs', '{now}');
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+    VALUES ('hydrographs', 'attributes', 'hydrographs', '{now}');
+    """.format(
+        connection_endpoint_checks=connection_endpoint_checks,
+        connection_triggers=connection_triggers,
+        srs_id=srs_id,
+        srs_name="EPSG:{0}".format(srs_id),
+        now=_now_iso(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Migration framework
+# ---------------------------------------------------------------------------
+
+MigrationFunc = Callable[[sqlite3.Connection], None]
+
+MIGRATIONS: Dict[int, MigrationFunc] = {}
+"""Registry of ``from_version -> migration function``.
+
+Empty in production: :data:`CURRENT_SCHEMA_VERSION` is ``1`` and there is
+nothing older to migrate from yet. A migration function receives an open
+connection whose ``meta.schema_version`` still reads ``from_version`` and
+must leave the database in valid ``from_version + 1`` shape; it must not
+touch ``meta.schema_version`` itself -- :func:`apply_migrations` bumps it
+after the function returns successfully. ``tests/test_gpkg.py`` proves this
+machinery with a synthetic ``0 -> 1`` migration registered locally, without
+adding a real historical version here.
+"""
+
+
+def apply_migrations(
+    conn: sqlite3.Connection,
+    target_version: int,
+    migrations: Mapping[int, MigrationFunc] = MIGRATIONS,
+) -> int:
+    """Bring a database from its current ``schema_version`` up to ``target_version``.
+
+    Applies each migration in order inside its own transaction, bumping
+    ``meta.schema_version`` only after that migration's function returns
+    without raising. Idempotent when the database is already at
+    ``target_version``.
+
+    Args:
+        conn: Open connection, ``PRAGMA foreign_keys`` already set.
+        target_version: The schema version to reach.
+        migrations: Mapping of ``from_version -> function``; defaults to the
+            module registry, overridable so tests can exercise the mechanism
+            without a real historical version.
+
+    Returns:
+        The schema version after migration (equal to ``target_version`` on
+        success).
+
+    Raises:
+        MigrationError: If no migration is registered for the current version
+            and it is still below ``target_version``, or if a migration
+            function raises -- in which case its transaction is rolled back
+            and ``schema_version`` is left unchanged.
+    """
+    version = _get_schema_version(conn)
+    while version < target_version:
+        migration = migrations.get(version)
+        if migration is None:
+            raise MigrationError(
+                "apply_migrations: no migration registered to advance "
+                "schema_version {0} towards {1}".format(version, target_version)
+            )
+        conn.execute("BEGIN")
+        try:
+            migration(conn)
+            next_version = version + 1
+            conn.execute(
+                "UPDATE meta SET schema_version = ? WHERE id = 1", (next_version,)
+            )
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            raise MigrationError(
+                "apply_migrations: migration from schema_version {0} failed: "
+                "{1}".format(version, exc)
+            )
+        version = next_version
+    return version
+
+
+def _get_schema_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()
+    if row is None:
+        raise ModelError("_get_schema_version: meta table has no row")
+    return int(row[0])
+
+
+def _validate_and_migrate(conn: sqlite3.Connection) -> None:
+    """Refuse a future schema; migrate an older one up.
+
+    Raises:
+        SchemaVersionError: If the stored version is newer than this build
+            understands, or older with no migration path to reach it.
+    """
+    version = _get_schema_version(conn)
+    if version == CURRENT_SCHEMA_VERSION:
+        return
+    if version > CURRENT_SCHEMA_VERSION:
+        raise SchemaVersionError(
+            "cannot open model GeoPackage: schema_version {0} is newer than "
+            "this QDrainage build supports (max {1}); upgrade QDrainage to "
+            "open this file".format(version, CURRENT_SCHEMA_VERSION)
+        )
+    try:
+        apply_migrations(conn, CURRENT_SCHEMA_VERSION)
+    except MigrationError as exc:
+        raise SchemaVersionError(
+            "cannot open model GeoPackage: schema_version {0} is older than "
+            "this build's {1} and could not be migrated forward: "
+            "{2}".format(version, CURRENT_SCHEMA_VERSION, exc)
+        )
+
+
+# ---------------------------------------------------------------------------
+# ModelGeoPackage: the main entry point
+# ---------------------------------------------------------------------------
+
+
+class ModelGeoPackage:
+    """An open connection to one QDrainage model GeoPackage.
+
+    Construct with :meth:`create` or :meth:`open`, not directly. Usable as a
+    context manager, which closes the underlying connection on exit::
+
+        with ModelGeoPackage.create(path, crs="EPSG:27700") as model:
+            model.write_catchment(catchment, polygon_rings)
+    """
+
+    def __init__(self, path: str, conn: sqlite3.Connection, srs_id: int):
+        self.path = path
+        self._conn = conn
+        self._srs_id = srs_id
+
+    # -- lifecycle ----------------------------------------------------
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """The underlying :class:`sqlite3.Connection`, for read-only ad hoc
+        queries (e.g. from a test)."""
+        return self._conn
+
+    @property
+    def srs_id(self) -> int:
+        """The model's spatial reference id, as stored in
+        ``gpkg_spatial_ref_sys`` and used on every geometry this instance
+        writes."""
+        return self._srs_id
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "ModelGeoPackage":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    @classmethod
+    def create(
+        cls,
+        path: str,
+        crs: str,
+        dem_path: Optional[str] = None,
+        dem_hash: Optional[str] = None,
+    ) -> "ModelGeoPackage":
+        """Create a new model GeoPackage.
+
+        Args:
+            path: Destination file path; must not already exist.
+            crs: The model's CRS, as ``"EPSG:<code>"``.
+            dem_path: Path to the registered DEM, if any yet.
+            dem_hash: Content hash of the registered DEM, if any yet.
+
+        Returns:
+            An open :class:`ModelGeoPackage` at :data:`CURRENT_SCHEMA_VERSION`.
+
+        Raises:
+            ModelError: If ``path`` already exists or ``crs`` is not a valid
+                ``"EPSG:<code>"`` string.
+        """
+        if os.path.exists(path):
+            raise ModelError("create: {0!r} already exists".format(path))
+
+        srs_id = _parse_epsg(crs)
+
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("PRAGMA application_id = {0}".format(GPKG_APPLICATION_ID))
+            conn.execute("PRAGMA user_version = {0}".format(GPKG_USER_VERSION))
+            conn.executescript(_schema_sql(srs_id))
+            conn.execute(
+                """
+                INSERT INTO meta (id, schema_version, dem_path, dem_hash, created_at, crs)
+                VALUES (1, ?, ?, ?, ?, ?)
+                """,
+                (CURRENT_SCHEMA_VERSION, dem_path, dem_hash, _now_iso(), crs),
+            )
+            conn.commit()
+        except Exception:
+            conn.close()
+            if os.path.exists(path):
+                os.remove(path)
+            raise
+        conn.execute("PRAGMA foreign_keys = ON")
+        return cls(path, conn, srs_id)
+
+    @classmethod
+    def open(cls, path: str) -> "ModelGeoPackage":
+        """Open an existing model GeoPackage.
+
+        Validates the SQLite ``application_id`` and migrates or refuses the
+        file based on ``meta.schema_version`` before returning it -- an
+        unknown future version is refused, never silently opened.
+
+        Args:
+            path: Path to an existing ``.gpkg`` file.
+
+        Returns:
+            An open :class:`ModelGeoPackage` at :data:`CURRENT_SCHEMA_VERSION`.
+
+        Raises:
+            ModelError: If the file does not exist or is not a GeoPackage
+                (wrong ``application_id``).
+            SchemaVersionError: If ``meta.schema_version`` is newer than this
+                build supports, or older with no migration path to reach it.
+        """
+        if not os.path.exists(path):
+            raise ModelError("open: {0!r} does not exist".format(path))
+
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        application_id = conn.execute("PRAGMA application_id").fetchone()[0]
+        if application_id != GPKG_APPLICATION_ID:
+            conn.close()
+            raise ModelError(
+                "open: {0!r} is not a GeoPackage (application_id {1:#x}, "
+                "expected {2:#x})".format(path, application_id, GPKG_APPLICATION_ID)
+            )
+
+        try:
+            _validate_and_migrate(conn)
+        except SchemaVersionError:
+            conn.close()
+            raise
+
+        row = conn.execute("SELECT crs FROM meta WHERE id = 1").fetchone()
+        srs_id = _parse_epsg(row[0])
+        return cls(path, conn, srs_id)
+
+    # -- meta -----------------------------------------------------------
+
+    def read_meta(self) -> Dict[str, Any]:
+        """Return the ``meta`` row as a dict."""
+        row = self._conn.execute(
+            "SELECT schema_version, dem_path, dem_hash, created_at, crs FROM meta WHERE id = 1"
+        ).fetchone()
+        return {
+            "schema_version": row[0],
+            "dem_path": row[1],
+            "dem_hash": row[2],
+            "created_at": row[3],
+            "crs": row[4],
+        }
+
+    def set_dem_and_check_stale(
+        self, dem_path: Optional[str], dem_hash: Optional[str]
+    ) -> Tuple[str, ...]:
+        """Register a (re-)derived DEM and flag catchments whose parameters
+        are now out of date.
+
+        Compares ``dem_hash`` against the stored ``meta.dem_hash``. When they
+        differ *and* a previous hash was already on file, every row of
+        ``catchments`` gets ``params_stale = 1`` -- derived parameters
+        (slope, flow path, Tc, ...) are stored columns, not recomputed live,
+        so this is how the model records that they no longer match the
+        terrain. A first-time DEM registration (no previous hash) does not
+        mark anything stale, since there is nothing to be stale relative to.
+
+        Args:
+            dem_path: New DEM path.
+            dem_hash: New DEM content hash.
+
+        Returns:
+            The ids of catchments marked stale by this call (empty if the
+            hash is unchanged or this is the first DEM registered).
+
+        Called by task 4.3 whenever the DEM is (re-)registered or edited.
+        """
+        previous = self.read_meta()
+        stale_ids: Tuple[str, ...] = ()
+
+        if previous["dem_hash"] is not None and previous["dem_hash"] != dem_hash:
+            rows = self._conn.execute("SELECT id FROM catchments").fetchall()
+            stale_ids = tuple(row[0] for row in rows)
+            self._conn.execute("UPDATE catchments SET params_stale = 1")
+
+        self._conn.execute(
+            "UPDATE meta SET dem_path = ?, dem_hash = ? WHERE id = 1",
+            (dem_path, dem_hash),
+        )
+        self._conn.commit()
+        return stale_ids
+
+    # -- catchments -------------------------------------------------------
+
+    def write_catchment(self, catchment: Catchment, polygon: Sequence[Ring]) -> None:
+        """Insert or replace one catchment row.
+
+        Args:
+            catchment: The dataclass; :attr:`Catchment.tr55_flow_path` is not
+                persisted (see its docstring -- v1's schema does not carry
+                it).
+            polygon: Exterior ring first, then any holes, in the model CRS.
+        """
+        geom = encode_polygon(polygon, self._srs_id)
+        centroid = catchment.centroid
+        outlet = catchment.outlet
+        self._conn.execute(
+            """
+            INSERT INTO catchments (
+                id, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
+                mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
+                tc_minutes, tc_method, cn, runoff_coefficient,
+                outlet_x, outlet_y, params_stale
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name, geom=excluded.geom, area_m2=excluded.area_m2,
+                perimeter_m=excluded.perimeter_m, centroid_x=excluded.centroid_x,
+                centroid_y=excluded.centroid_y, mean_elev=excluded.mean_elev,
+                mean_slope=excluded.mean_slope,
+                longest_flow_path_m=excluded.longest_flow_path_m,
+                path_slope_1085=excluded.path_slope_1085,
+                tc_minutes=excluded.tc_minutes, tc_method=excluded.tc_method,
+                cn=excluded.cn, runoff_coefficient=excluded.runoff_coefficient,
+                outlet_x=excluded.outlet_x, outlet_y=excluded.outlet_y,
+                params_stale=excluded.params_stale
+            """,
+            (
+                catchment.id,
+                catchment.name,
+                geom,
+                catchment.area_m2,
+                catchment.perimeter_m,
+                centroid.x if centroid is not None else None,
+                centroid.y if centroid is not None else None,
+                catchment.mean_elevation_m,
+                catchment.mean_slope,
+                catchment.longest_flow_path_m,
+                catchment.path_slope,
+                catchment.tc_minutes,
+                catchment.tc_method.value if catchment.tc_method is not None else None,
+                catchment.cn,
+                catchment.runoff_coefficient,
+                outlet.x if outlet is not None else None,
+                outlet.y if outlet is not None else None,
+                _bool_to_int(catchment.params_stale),
+            ),
+        )
+        self._conn.commit()
+
+    def read_catchment(self, catchment_id: str) -> Tuple[Catchment, Tuple[Ring, ...]]:
+        """Read back one catchment and its polygon.
+
+        Returns:
+            ``(catchment, rings)`` -- the reconstructed dataclass and the
+            polygon as ``(exterior, *holes)``, each a tuple of ``(x, y)``.
+
+        Raises:
+            KeyError: If no catchment has this id.
+        """
+        row = self._conn.execute(
+            """
+            SELECT id, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
+                   mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
+                   tc_minutes, tc_method, cn, runoff_coefficient,
+                   outlet_x, outlet_y, params_stale
+            FROM catchments WHERE id = ?
+            """,
+            (catchment_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(catchment_id)
+
+        (
+            id_, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
+            mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
+            tc_minutes, tc_method, cn, runoff_coefficient,
+            outlet_x, outlet_y, params_stale,
+        ) = row
+
+        kind, rings, _srs_id = decode_geometry(geom)
+        if kind != "POLYGON":
+            raise GeometryError(
+                "read_catchment: catchments.geom for {0!r} is not a "
+                "POLYGON (got {1})".format(catchment_id, kind)
+            )
+
+        centroid = Point2D(centroid_x, centroid_y) if centroid_x is not None else None
+        outlet = Point2D(outlet_x, outlet_y) if outlet_x is not None else None
+
+        catchment = Catchment(
+            id=id_,
+            name=name,
+            area_m2=area_m2,
+            perimeter_m=perimeter_m,
+            centroid=centroid,
+            mean_elevation_m=mean_elev,
+            mean_slope=mean_slope,
+            longest_flow_path_m=longest_flow_path_m,
+            path_slope=path_slope_1085,
+            outlet=outlet,
+            cn=cn,
+            runoff_coefficient=runoff_coefficient,
+            tc_minutes=tc_minutes,
+            tc_method=TcMethod(tc_method) if tc_method is not None else None,
+            params_stale=_int_to_bool(params_stale),
+        )
+        return catchment, tuple(tuple(ring) for ring in rings)
+
+    def list_catchment_ids(self) -> Tuple[str, ...]:
+        """All catchment ids, insertion order."""
+        rows = self._conn.execute("SELECT id FROM catchments ORDER BY rowid").fetchall()
+        return tuple(row[0] for row in rows)
+
+    # -- connections --------------------------------------------------
+
+    def write_connection(
+        self,
+        connection_id: str,
+        line: Sequence[Coordinate],
+        from_type: str,
+        from_id: str,
+        to_type: str,
+        to_id: str,
+    ) -> None:
+        """Insert one connection edge.
+
+        Args:
+            connection_id: Unique identifier.
+            line: Vertices of the connecting line, in the model CRS.
+            from_type: :data:`ConnectionEndpointType.CATCHMENT` or ``.CONTROL``.
+            from_id: Id of the row in the table ``from_type`` names.
+            to_type: As ``from_type``, for the downstream end.
+            to_id: Id of the row in the table ``to_type`` names.
+
+        Raises:
+            sqlite3.IntegrityError: If ``from_id``/``to_id`` does not exist in
+                the table its type names -- enforced by ``BEFORE INSERT``
+                triggers, since SQLite has no native polymorphic foreign key.
+        """
+        geom = encode_linestring(line, self._srs_id)
+        self._conn.execute(
+            """
+            INSERT INTO connections (id, geom, from_type, from_id, to_type, to_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (connection_id, geom, from_type, from_id, to_type, to_id),
+        )
+        self._conn.commit()
+
+    def read_connection(self, connection_id: str) -> Dict[str, Any]:
+        """Read back one connection.
+
+        Raises:
+            KeyError: If no connection has this id.
+        """
+        row = self._conn.execute(
+            "SELECT id, geom, from_type, from_id, to_type, to_id FROM connections WHERE id = ?",
+            (connection_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(connection_id)
+        _kind, coords, _srs_id = decode_geometry(row[1])
+        return {
+            "id": row[0],
+            "line": tuple(coords),
+            "from_type": row[2],
+            "from_id": row[3],
+            "to_type": row[4],
+            "to_id": row[5],
+        }
+
+    # -- stormwater controls -------------------------------------------
+
+    def write_control(
+        self,
+        control_id: str,
+        name: str,
+        control_type: ControlType,
+        point: Coordinate,
+        depth_area_table: Sequence[Tuple[float, float]] = (),
+    ) -> None:
+        """Insert one stormwater control.
+
+        Args:
+            control_id: Unique identifier.
+            name: User-facing label.
+            control_type: One of :class:`ControlType`.
+            point: The control's location in the model CRS.
+            depth_area_table: ``(depth_m, area_m2)`` pairs, stored as JSON.
+                Stage-storage geometry beyond this table is out of scope for
+                v1 (task 6.1 owns level-pool routing).
+        """
+        geom = encode_point(point[0], point[1], self._srs_id)
+        self._conn.execute(
+            """
+            INSERT INTO sw_controls (id, name, geom, control_type, depth_area_table_json)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                control_id,
+                name,
+                geom,
+                control_type.value if isinstance(control_type, ControlType) else control_type,
+                json.dumps([list(pair) for pair in depth_area_table]),
+            ),
+        )
+        self._conn.commit()
+
+    def read_control(self, control_id: str) -> Dict[str, Any]:
+        """Read back one stormwater control.
+
+        Raises:
+            KeyError: If no control has this id.
+        """
+        row = self._conn.execute(
+            "SELECT id, name, geom, control_type, depth_area_table_json FROM sw_controls WHERE id = ?",
+            (control_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(control_id)
+        _kind, (x, y), _srs_id = decode_geometry(row[2])
+        return {
+            "id": row[0],
+            "name": row[1],
+            "point": (x, y),
+            "control_type": ControlType(row[3]),
+            "depth_area_table": tuple(tuple(pair) for pair in json.loads(row[4])),
+        }
+
+    # -- idf curves / storm profiles (generic JSON payload) --------------
+
+    def write_idf_curve(
+        self, curve_id: str, name: str, kind: str, source: str, data: Mapping[str, Any]
+    ) -> None:
+        """Insert one IDF curve as an opaque JSON payload.
+
+        The payload shape is owned by task 5.1 (rainfall panel); this layer
+        only guarantees it round-trips through JSON.
+        """
+        self._conn.execute(
+            "INSERT INTO idf_curves (id, name, kind, source, data_json) VALUES (?, ?, ?, ?, ?)",
+            (curve_id, name, kind, source, json.dumps(dict(data))),
+        )
+        self._conn.commit()
+
+    def read_idf_curve(self, curve_id: str) -> Dict[str, Any]:
+        """Raises: KeyError -- if no curve has this id."""
+        row = self._conn.execute(
+            "SELECT id, name, kind, source, data_json FROM idf_curves WHERE id = ?",
+            (curve_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(curve_id)
+        return {
+            "id": row[0],
+            "name": row[1],
+            "kind": row[2],
+            "source": row[3],
+            "data": json.loads(row[4]),
+        }
+
+    def write_storm_profile(
+        self,
+        profile_id: str,
+        name: str,
+        kind: str,
+        timestep_min: Optional[float],
+        data: Mapping[str, Any],
+    ) -> None:
+        """Insert one storm profile as an opaque JSON payload."""
+        self._conn.execute(
+            "INSERT INTO storm_profiles (id, name, kind, timestep_min, data_json) VALUES (?, ?, ?, ?, ?)",
+            (profile_id, name, kind, timestep_min, json.dumps(dict(data))),
+        )
+        self._conn.commit()
+
+    def read_storm_profile(self, profile_id: str) -> Dict[str, Any]:
+        """Raises: KeyError -- if no profile has this id."""
+        row = self._conn.execute(
+            "SELECT id, name, kind, timestep_min, data_json FROM storm_profiles WHERE id = ?",
+            (profile_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(profile_id)
+        return {
+            "id": row[0],
+            "name": row[1],
+            "kind": row[2],
+            "timestep_min": row[3],
+            "data": json.loads(row[4]),
+        }
+
+    # -- scenarios ------------------------------------------------------
+
+    def write_scenario(self, scenario: Scenario) -> None:
+        """Insert one scenario using :meth:`Scenario.to_dict` as the sole
+        serialisation, plus its computed fingerprint.
+
+        The flat columns (``tc_method``, ``ia_formulation``, ``amc``, ...)
+        are a projection of ``to_dict()`` for browsability in the QGIS
+        attribute table -- ``to_dict()``/``from_dict()`` remain the one
+        format that round-trips a :class:`Scenario`, per the module's
+        boundary rules.
+        """
+        data = scenario.to_dict()
+        fingerprint = scenario.fingerprint()
+        self._conn.execute(
+            """
+            INSERT INTO scenarios (
+                id, name, method, tc_method, min_tc_minutes, ia_formulation,
+                amc, apply_amc_conversion, peak_rate_factor, idf_id,
+                storm_profile_kind, peak_position, user_profile_path,
+                default_climate_uplift, timestep_min, timestep_fraction,
+                created_at_utc, notes, extras_json, fingerprint
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                data["id"],
+                data["name"],
+                data["method"],
+                data["tc_method"],
+                data["min_tc_minutes"],
+                data["ia_formulation"],
+                data["amc"],
+                _bool_to_int(data["apply_amc_conversion"]),
+                data["peak_rate_factor"],
+                data["idf_id"],
+                data["storm_profile_kind"],
+                data["peak_position"],
+                data["user_profile_path"],
+                data["default_climate_uplift"],
+                data["timestep_min"],
+                data["timestep_fraction"],
+                data["created_at_utc"],
+                data["notes"],
+                json.dumps(data["extras"]),
+                fingerprint,
+            ),
+        )
+        self._conn.commit()
+
+    def read_scenario(self, scenario_id: str) -> Tuple[Scenario, str]:
+        """Read back one scenario.
+
+        Returns:
+            ``(scenario, stored_fingerprint)`` -- the rebuilt
+            :class:`Scenario` (via :meth:`Scenario.from_dict`) and the
+            fingerprint that was stored alongside it, so a caller can compare
+            it against a freshly computed one.
+
+        Raises:
+            KeyError: If no scenario has this id.
+        """
+        row = self._conn.execute(
+            """
+            SELECT id, name, method, tc_method, min_tc_minutes, ia_formulation,
+                   amc, apply_amc_conversion, peak_rate_factor, idf_id,
+                   storm_profile_kind, peak_position, user_profile_path,
+                   default_climate_uplift, timestep_min, timestep_fraction,
+                   created_at_utc, notes, extras_json, fingerprint
+            FROM scenarios WHERE id = ?
+            """,
+            (scenario_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(scenario_id)
+
+        data = {
+            "id": row[0],
+            "name": row[1],
+            "method": row[2],
+            "tc_method": row[3],
+            "min_tc_minutes": row[4],
+            "ia_formulation": row[5],
+            "amc": row[6],
+            "apply_amc_conversion": _int_to_bool(row[7]),
+            "peak_rate_factor": row[8],
+            "idf_id": row[9],
+            "storm_profile_kind": row[10],
+            "peak_position": row[11],
+            "user_profile_path": row[12],
+            "default_climate_uplift": row[13],
+            "timestep_min": row[14],
+            "timestep_fraction": row[15],
+            "created_at_utc": row[16],
+            "notes": row[17],
+            "extras": json.loads(row[18]),
+        }
+        stored_fingerprint = row[19]
+        return Scenario.from_dict(data), stored_fingerprint
+
+    # -- runs / hydrographs ----------------------------------------------
+
+    def write_run(
+        self,
+        run_id: str,
+        scenario_id: str,
+        created_at: str,
+        return_periods_yr: Sequence[float],
+        idf_name: str = "",
+        warnings: Sequence[str] = (),
+    ) -> None:
+        """Insert one run header.
+
+        Raises:
+            sqlite3.IntegrityError: If ``scenario_id`` does not exist.
+        """
+        self._conn.execute(
+            """
+            INSERT INTO runs (id, scenario_id, created_at, return_periods_json, idf_name, warnings_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                scenario_id,
+                created_at,
+                json.dumps(list(return_periods_yr)),
+                idf_name,
+                json.dumps(list(warnings)),
+            ),
+        )
+        self._conn.commit()
+
+    def read_run(self, run_id: str) -> Dict[str, Any]:
+        """Raises: KeyError -- if no run has this id."""
+        row = self._conn.execute(
+            "SELECT id, scenario_id, created_at, return_periods_json, idf_name, warnings_json FROM runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(run_id)
+        return {
+            "id": row[0],
+            "scenario_id": row[1],
+            "created_at": row[2],
+            "return_periods_yr": tuple(json.loads(row[3])),
+            "idf_name": row[4],
+            "warnings": tuple(json.loads(row[5])),
+        }
+
+    def write_hydrograph_rows(self, rows: Sequence[HydrographRow]) -> None:
+        """Insert long-format hydrograph ordinates.
+
+        Raises:
+            sqlite3.IntegrityError: If a row's ``run_id`` does not exist.
+        """
+        self._conn.executemany(
+            """
+            INSERT INTO hydrographs (run_id, catchment_id, return_period_yr, t_seconds, q_cumecs)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (row.run_id, row.catchment_id, row.return_period_yr, row.t_seconds, row.q_cumecs)
+                for row in rows
+            ],
+        )
+        self._conn.commit()
+
+    def read_hydrograph_rows(
+        self, run_id: str, catchment_id: str, return_period_yr: float
+    ) -> Tuple[HydrographRow, ...]:
+        """Read back one hydrograph's ordinates, ``t_seconds`` ascending."""
+        rows = self._conn.execute(
+            """
+            SELECT run_id, catchment_id, return_period_yr, t_seconds, q_cumecs
+            FROM hydrographs
+            WHERE run_id = ? AND catchment_id = ? AND return_period_yr = ?
+            ORDER BY t_seconds
+            """,
+            (run_id, catchment_id, return_period_yr),
+        ).fetchall()
+        return tuple(
+            HydrographRow(
+                run_id=row[0],
+                catchment_id=row[1],
+                return_period_yr=row[2],
+                t_seconds=row[3],
+                q_cumecs=row[4],
+            )
+            for row in rows
+        )

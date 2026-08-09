@@ -13,7 +13,7 @@ and :class:`~qdrainage.hydrology.tc.TR55FlowPath`). No QGIS, no Qt, no NumPy.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Mapping, Optional
 
 from .errors import InsufficientDataError, InvalidParameterError
 from .tc import TcMethod, TR55FlowPath
@@ -119,6 +119,18 @@ class Catchment:
 
     tc_method: Optional[TcMethod] = None
     """Which method produced :attr:`tc_minutes`; serialises to its string value."""
+
+    tc_by_method: Optional[Mapping[str, Optional[float]]] = None
+    """Every Tc method's unclamped value in minutes, for the side-by-side
+    comparison the results UI shows -- the plain-Python storage mirror of
+    :attr:`~qdrainage.hydrology.tc.TcResult.by_method`, keyed by
+    :class:`~qdrainage.hydrology.tc.TcMethod` **string value** (matching how
+    :attr:`tc_method` itself is stored) rather than the enum, so it survives
+    a JSON round trip through the model GeoPackage's ``tc_by_method_json``
+    column unchanged. ``None`` for a method whose required inputs were not
+    available at derivation time (e.g. SCS lag before a curve number is
+    assigned); ``None`` for the whole mapping if Tc has never been derived.
+    """
 
     tr55_flow_path: Optional[TR55FlowPath] = None
     """Segmented flow path for the TR-55 method, all lengths in metres.

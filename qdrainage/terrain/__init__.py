@@ -63,6 +63,17 @@ from .errors import (
     TerrainError,
 )
 from .fill import DEFAULT_EPSILON, FillResult, fill_depressions
+from .params import (
+    CatchmentTerrainParams,
+    LongestFlowPath,
+    PathSlope1085,
+    default_outlet_cell,
+    derive_catchment_parameters,
+    longest_flow_path,
+    mean_elevation,
+    mean_slope_d8,
+    path_slope_10_85,
+)
 from .pipeline import TerrainAnalysis, analyse_dem
 from .watershed import (
     DEFAULT_SNAP_RADIUS_CELLS,
@@ -94,7 +105,10 @@ __all__ = [
     "NORTHEAST",
     "NO_FLOW",
     "CatchmentComparison",
+    "CatchmentTerrainParams",
     "FillResult",
+    "LongestFlowPath",
+    "PathSlope1085",
     "PourPointSnap",
     "Ring",
     "TerrainAnalysis",
@@ -105,12 +119,18 @@ __all__ = [
     "analyse_dem",
     "canonical_index",
     "compare_catchments",
+    "default_outlet_cell",
+    "derive_catchment_parameters",
     "fill_depressions",
     "flow_accumulation",
     "flow_direction",
     "flow_receivers",
     "is_valid_code",
+    "longest_flow_path",
+    "mean_elevation",
+    "mean_slope_d8",
     "offset_for_code",
+    "path_slope_10_85",
     "polygonize_mask",
     "rotation_degrees",
     "snap_pour_point",

@@ -13,7 +13,10 @@ Application tables
 * ``meta`` -- one row: ``schema_version``, ``dem_path``, ``dem_hash``,
   ``created_at``, ``crs``.
 * ``catchments`` (polygon) -- geometry-derived and user-assigned parameters,
-  the plain mirror of :class:`~qdrainage.hydrology.catchment.Catchment`.
+  the plain mirror of :class:`~qdrainage.hydrology.catchment.Catchment`,
+  including ``tc_by_method_json`` (schema 2, task 4.3): every Tc method's
+  unclamped value, for the side-by-side comparison the results UI shows,
+  alongside the single selected ``tc_minutes``/``tc_method`` pair.
 * ``connections`` (line) -- ``from_type``/``from_id`` to ``to_type``/``to_id``,
   a polymorphic edge between a catchment and a stormwater control.
 * ``sw_controls`` (point) -- ``control_type`` plus a depth-area table as JSON.
@@ -152,10 +155,15 @@ GPKG_APPLICATION_ID = 0x47504B47
 GPKG_USER_VERSION = 10300
 """SQLite ``user_version`` encoding GeoPackage version 1.3.0 as ``MMmmPP``."""
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 """The ``meta.schema_version`` this build writes and expects to open.
 
-There is exactly one version so far; see :data:`MIGRATIONS`.
+Version 2 (task 4.3) adds ``catchments.tc_by_method_json`` -- every Tc
+method's unclamped value, for the side-by-side comparison the results UI
+shows -- via the ``1 -> 2`` entry in :data:`MIGRATIONS`. A file written by
+schema 1 opens and migrates automatically through
+:meth:`ModelGeoPackage.open`; nothing about a schema-1 file's other columns
+changes.
 """
 
 _GEOMETRY_MAGIC = b"GP"
@@ -544,12 +552,32 @@ def _schema_sql(srs_id: int) -> str:
         path_slope_1085 REAL,
         tc_minutes REAL,
         tc_method TEXT,
+        tc_by_method_json TEXT,
         cn REAL,
         runoff_coefficient REAL,
         outlet_x REAL,
         outlet_y REAL,
         params_stale INTEGER NOT NULL DEFAULT 0
     );
+
+    -- Any genuine change to catchments.geom -- whether written through
+    -- ModelGeoPackage.write_catchment (a re-drawn or re-delineated polygon)
+    -- or through a native edit of the catchments feature layer in QGIS
+    -- (this table is a real registered GeoPackage feature table, so QGIS's
+    -- own vector editing tools can write to it directly, bypassing this
+    -- module entirely) -- invalidates every terrain/Tc parameter derived
+    -- from the old shape. `IS NOT` on a BLOB column is a byte-for-byte
+    -- comparison, so re-writing the *same* geometry (an upsert that only
+    -- touches other columns, e.g. task 4.3's parameter recompute) does not
+    -- spuriously mark the row stale. See task 4.3's params_stale
+    -- invalidation-path enumeration (this module's docstring / the task's
+    -- reporting contract) -- this trigger is one of three paths.
+    CREATE TRIGGER trg_catchments_geom_edit_marks_stale
+    AFTER UPDATE OF geom ON catchments
+    WHEN NEW.geom IS NOT OLD.geom
+    BEGIN
+        UPDATE catchments SET params_stale = 1 WHERE id = NEW.id;
+    END;
 
     -- ------------------------------------------------------------------
     -- connections (line): polymorphic edge, catchment <-> control
@@ -706,17 +734,46 @@ def _schema_sql(srs_id: int) -> str:
 
 MigrationFunc = Callable[[sqlite3.Connection], None]
 
-MIGRATIONS: Dict[int, MigrationFunc] = {}
+
+def _migrate_1_to_2(conn: sqlite3.Connection) -> None:
+    """Schema 1 -> 2 (task 4.3): add ``catchments.tc_by_method_json``.
+
+    A schema-1 ``catchments`` table has no ``tc_by_method_json`` column and
+    no geometry-edit trigger. ``ALTER TABLE ... ADD COLUMN`` is the
+    standard SQLite-safe way to widen an existing table without rebuilding
+    it; the new column is nullable with no default, so every existing row
+    reads back ``tc_by_method`` as ``None`` until parameters are next
+    derived. The trigger is schema-neutral DDL (it does not read or write
+    the new column) but is only present on a table created fresh at schema
+    2 -- add it here too, so a migrated file gets the same
+    geometry-edit-invalidates-parameters guarantee a freshly created one
+    has.
+    """
+    conn.execute("ALTER TABLE catchments ADD COLUMN tc_by_method_json TEXT")
+    conn.execute(
+        """
+        CREATE TRIGGER trg_catchments_geom_edit_marks_stale
+        AFTER UPDATE OF geom ON catchments
+        WHEN NEW.geom IS NOT OLD.geom
+        BEGIN
+            UPDATE catchments SET params_stale = 1 WHERE id = NEW.id;
+        END;
+        """
+    )
+
+
+MIGRATIONS: Dict[int, MigrationFunc] = {
+    1: _migrate_1_to_2,
+}
 """Registry of ``from_version -> migration function``.
 
-Empty in production: :data:`CURRENT_SCHEMA_VERSION` is ``1`` and there is
-nothing older to migrate from yet. A migration function receives an open
-connection whose ``meta.schema_version`` still reads ``from_version`` and
-must leave the database in valid ``from_version + 1`` shape; it must not
-touch ``meta.schema_version`` itself -- :func:`apply_migrations` bumps it
-after the function returns successfully. ``tests/test_gpkg.py`` proves this
-machinery with a synthetic ``0 -> 1`` migration registered locally, without
-adding a real historical version here.
+A migration function receives an open connection whose
+``meta.schema_version`` still reads ``from_version`` and must leave the
+database in valid ``from_version + 1`` shape; it must not touch
+``meta.schema_version`` itself -- :func:`apply_migrations` bumps it after
+the function returns successfully. ``tests/test_gpkg.py`` additionally
+proves the machinery itself with a synthetic ``0 -> 1`` migration registered
+locally, independent of this real registry.
 """
 
 
@@ -1018,9 +1075,9 @@ class ModelGeoPackage:
             INSERT INTO catchments (
                 id, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
                 mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
-                tc_minutes, tc_method, cn, runoff_coefficient,
+                tc_minutes, tc_method, tc_by_method_json, cn, runoff_coefficient,
                 outlet_x, outlet_y, params_stale
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, geom=excluded.geom, area_m2=excluded.area_m2,
                 perimeter_m=excluded.perimeter_m, centroid_x=excluded.centroid_x,
@@ -1029,6 +1086,7 @@ class ModelGeoPackage:
                 longest_flow_path_m=excluded.longest_flow_path_m,
                 path_slope_1085=excluded.path_slope_1085,
                 tc_minutes=excluded.tc_minutes, tc_method=excluded.tc_method,
+                tc_by_method_json=excluded.tc_by_method_json,
                 cn=excluded.cn, runoff_coefficient=excluded.runoff_coefficient,
                 outlet_x=excluded.outlet_x, outlet_y=excluded.outlet_y,
                 params_stale=excluded.params_stale
@@ -1047,6 +1105,9 @@ class ModelGeoPackage:
                 catchment.path_slope,
                 catchment.tc_minutes,
                 catchment.tc_method.value if catchment.tc_method is not None else None,
+                json.dumps(dict(catchment.tc_by_method))
+                if catchment.tc_by_method is not None
+                else None,
                 catchment.cn,
                 catchment.runoff_coefficient,
                 outlet.x if outlet is not None else None,
@@ -1054,6 +1115,92 @@ class ModelGeoPackage:
                 _bool_to_int(catchment.params_stale),
             ),
         )
+        self._conn.commit()
+
+    def write_catchment_parameters(
+        self,
+        catchment_id: str,
+        area_m2: Optional[float],
+        perimeter_m: Optional[float],
+        centroid: Optional[Point2D],
+        mean_elevation_m: Optional[float],
+        mean_slope: Optional[float],
+        longest_flow_path_m: Optional[float],
+        path_slope_1085: Optional[float],
+        outlet: Optional[Point2D],
+        tc_minutes: Optional[float],
+        tc_method: Optional[TcMethod],
+        tc_by_method: Optional[Mapping[str, Optional[float]]],
+    ) -> None:
+        """Write derived geometry/terrain/Tc parameters for one existing
+        catchment, without touching its geometry, name, or user-assigned
+        ``cn``/``runoff_coefficient`` -- the write task 4.3's "Derive
+        parameters" and "Recompute parameters" actions use, as distinct
+        from :meth:`write_catchment`'s full upsert (which also (re)writes
+        the polygon and can create a new row).
+
+        Always clears ``params_stale`` (writes ``0``): a successful
+        derive/recompute is the one operation in this module that is
+        allowed to clear the flag once it has been set. See the module
+        docstring's ``params_stale`` invalidation-path enumeration -- this
+        is the third path, the one that resolves the other two.
+
+        Args:
+            catchment_id: Id of an existing catchment row.
+            area_m2: Re-derived planimetric area, square metres.
+            perimeter_m: Re-derived perimeter, metres.
+            centroid: Re-derived centroid in the model CRS.
+            mean_elevation_m: Area-mean DEM elevation, metres.
+            mean_slope: Area-mean terrain slope, dimensionless (m/m).
+            longest_flow_path_m: Hydraulic length of the longest flow
+                path, metres.
+            path_slope_1085: 10-85 slope along that path, dimensionless
+                (m/m).
+            outlet: The outlet cell used to trace the flow path, in the
+                model CRS (only set here if it was not already known --
+                callers that already have an explicit outlet should pass
+                it through unchanged).
+            tc_minutes: The selected Tc method's value, minutes, after the
+                floor.
+            tc_method: The selected Tc method.
+            tc_by_method: Every Tc method's unclamped value, minutes,
+                keyed by :class:`~qdrainage.hydrology.tc.TcMethod` string
+                value (``None`` where a method's inputs were missing) --
+                stored as JSON in ``tc_by_method_json`` for the
+                side-by-side comparison the results UI shows.
+
+        Raises:
+            KeyError: If no catchment has this id.
+        """
+        cursor = self._conn.execute(
+            """
+            UPDATE catchments SET
+                area_m2 = ?, perimeter_m = ?, centroid_x = ?, centroid_y = ?,
+                mean_elev = ?, mean_slope = ?, longest_flow_path_m = ?,
+                path_slope_1085 = ?, outlet_x = ?, outlet_y = ?,
+                tc_minutes = ?, tc_method = ?, tc_by_method_json = ?,
+                params_stale = 0
+            WHERE id = ?
+            """,
+            (
+                area_m2,
+                perimeter_m,
+                centroid.x if centroid is not None else None,
+                centroid.y if centroid is not None else None,
+                mean_elevation_m,
+                mean_slope,
+                longest_flow_path_m,
+                path_slope_1085,
+                outlet.x if outlet is not None else None,
+                outlet.y if outlet is not None else None,
+                tc_minutes,
+                tc_method.value if tc_method is not None else None,
+                json.dumps(dict(tc_by_method)) if tc_by_method is not None else None,
+                catchment_id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(catchment_id)
         self._conn.commit()
 
     def read_catchment(self, catchment_id: str) -> Tuple[Catchment, Tuple[Ring, ...]]:
@@ -1070,7 +1217,7 @@ class ModelGeoPackage:
             """
             SELECT id, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
                    mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
-                   tc_minutes, tc_method, cn, runoff_coefficient,
+                   tc_minutes, tc_method, tc_by_method_json, cn, runoff_coefficient,
                    outlet_x, outlet_y, params_stale
             FROM catchments WHERE id = ?
             """,
@@ -1082,7 +1229,7 @@ class ModelGeoPackage:
         (
             id_, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
             mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
-            tc_minutes, tc_method, cn, runoff_coefficient,
+            tc_minutes, tc_method, tc_by_method_json, cn, runoff_coefficient,
             outlet_x, outlet_y, params_stale,
         ) = row
 
@@ -1111,6 +1258,7 @@ class ModelGeoPackage:
             runoff_coefficient=runoff_coefficient,
             tc_minutes=tc_minutes,
             tc_method=TcMethod(tc_method) if tc_method is not None else None,
+            tc_by_method=json.loads(tc_by_method_json) if tc_by_method_json is not None else None,
             params_stale=_int_to_bool(params_stale),
         )
         return catchment, tuple(tuple(ring) for ring in rings)

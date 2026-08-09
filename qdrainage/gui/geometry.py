@@ -42,6 +42,7 @@ are just as legitimate (not every DEM cell need be inside some catchment).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import List, Sequence, Tuple
 
@@ -51,6 +52,8 @@ __all__ = [
     "OverlapPair",
     "CoverageDiagnostic",
     "polygon_area",
+    "polygon_perimeter",
+    "polygon_centroid",
     "polygon_intersection_area",
     "detect_overlaps",
     "coverage_diagnostic",
@@ -153,6 +156,76 @@ def _signed_area(ring: Polygon) -> float:
         x2, y2 = ring[(i + 1) % n]
         total += x1 * y2 - x2 * y1
     return total / 2.0
+
+
+def polygon_perimeter(ring: Polygon) -> float:
+    """Perimeter of a simple polygon ring: the sum of its edge lengths.
+
+    Used by task 4.3's parameter-derivation step (the ``perimeter_m``
+    column) as the pure, unit-testable half of what production code gets
+    from ``QgsGeometry.length()`` -- see :func:`polygon_area`'s equivalent
+    role for area.
+
+    Args:
+        ring: Vertices in order, either winding direction. As with
+            :func:`polygon_area`, the closing vertex may be included
+            (``ring[0] == ring[-1]``) or omitted -- the wrap-around pairing
+            gives the same total either way, and an included closing vertex
+            simply contributes one zero-length edge.
+
+    Returns:
+        The perimeter, same linear units as the input coordinates. ``0.0``
+        if ``ring`` has fewer than 2 vertices.
+    """
+    n = len(ring)
+    if n < 2:
+        return 0.0
+    total = 0.0
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        total += math.hypot(x2 - x1, y2 - y1)
+    return total
+
+
+def polygon_centroid(ring: Polygon) -> Coordinate:
+    """Area centroid of a simple polygon ring, by the standard shoelace-based formula.
+
+    Used by task 4.3's parameter-derivation step (the ``centroid_x``/
+    ``centroid_y`` columns) as the pure, unit-testable half of what
+    production code gets from ``QgsGeometry.centroid()``.
+
+    Args:
+        ring: Vertices in order, either winding direction. The closing
+            vertex may be included or omitted, per :func:`polygon_area`.
+
+    Returns:
+        ``(cx, cy)``, the polygon's area centroid.
+
+    Raises:
+        ValueError: If ``ring`` has fewer than 3 vertices, or is
+            degenerate (zero area) -- the formula divides by the signed
+            area.
+    """
+    n = len(ring)
+    if n < 3:
+        raise ValueError(
+            "polygon_centroid: a polygon needs at least 3 vertices, got {0}".format(n)
+        )
+    signed_area = _signed_area(ring)
+    if abs(signed_area) < 1e-12:
+        raise ValueError("polygon_centroid: polygon is degenerate (zero area)")
+
+    cx = 0.0
+    cy = 0.0
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        cross = x1 * y2 - x2 * y1
+        cx += (x1 + x2) * cross
+        cy += (y1 + y2) * cross
+    factor = 1.0 / (6.0 * signed_area)
+    return (cx * factor, cy * factor)
 
 
 # ---------------------------------------------------------------------------

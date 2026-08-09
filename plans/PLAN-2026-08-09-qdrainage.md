@@ -151,7 +151,10 @@ This phase ships before any QGIS code, because it is the only part with a *corre
 
 Proves the QGIS plumbing end-to-end before the expensive modules land.
 
-### Task 2.1 [model: claude-sonnet-5 | effort: high]
+### Task 2.1 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-09 (verified, not QGIS-run)
+
+> **As built:** written against `sqlite3` directly rather than OGR, so the model layer stays importable in a bare interpreter like `hydrology/`. Structural GeoPackage conformance verified independently: `application_id=0x47504b47`, `user_version=10300`, all nine tables registered in `gpkg_contents`, POLYGON/LINESTRING/POINT in `gpkg_geometry_columns`. **The OGR/`ogrinfo` round-trip was NOT run** — no GDAL in the container — and is deferred to task 6.3's Docker CI job. `connections` uses `BEFORE INSERT`/`UPDATE` triggers for referential integrity because SQLite has no polymorphic foreign keys. `tests/test_no_qgis_imports.py` now guards `qdrainage/model/` too. Suite at 406 tests.
+
 **Context:** A QDrainage model lives in a single GeoPackage so it is inspectable, editable, versionable, and shareable. Schema migration is misery to retrofit, so the version marker ships in the first commit.
 **Inputs:** The hydrology dataclasses from task 1.1.
 **Work:** Create `qdrainage/model/gpkg.py` implementing creation of and access to a model GeoPackage with these tables: `meta` (schema_version, dem_path, dem_hash, created_at, crs), `catchments` (polygon; id, name, area_m2, perimeter_m, centroid, mean_elev, mean_slope, longest_flow_path_m, path_slope_1085, tc_minutes, tc_method, cn, runoff_coefficient, outlet_x, outlet_y, params_stale), `connections` (line; from_type, from_id, to_type, to_id), `sw_controls` (point; id, name, control_type enum, depth_area_table_json), `idf_curves`, `storm_profiles`, `scenarios` (Tc method, Ia ratio, AMC state, PRF, uplift, timestep), `runs` (scenario_id, timestamp, return_periods), `hydrographs` (long-format: run_id, catchment_id, return_period, t_seconds, q_cumecs). Include a migration framework keyed on `meta.schema_version` even though there is only one version.

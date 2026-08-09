@@ -122,6 +122,15 @@ This phase ships before any QGIS code, because it is the only part with a *corre
 **Acceptance:** `pytest tests/test_rational.py` passes; a test computes a textbook Rational peak cited by source to within 1%; a test asserts the trapezoid's area equals `C·i·A·D` within 1%; a test asserts the shape degenerates to a symmetric triangle at `D = Tc`; a test asserts the approximation flag is set.
 **Depends on:** 1.1, 1.2, 1.3
 
+### Task 1.7 [model: claude-sonnet-5 | effort: high] — ADDED 2026-08-09 during execution
+**Context:** A gap in the original plan. Task 1.1 created `catchment.py`, `scenario.py` and `results.py` to hold the shared dataclasses, but tasks 1.2–1.5 were each scoped to a specific algorithm module and 6.1 owns only `storage.py` — so **no task was ever assigned to implement these three modules' bodies**. 25 `NotImplementedError` stubs remain in them. Task 2.1 (GeoPackage round-trip) and 5.2 (run analysis) both consume them, so this blocks Phase 2.
+**Inputs:** `qdrainage/hydrology/catchment.py` (4 stubs), `scenario.py` (11 stubs), `results.py` (10 stubs); the completed `units.py`, `tc.py`, `idf.py`, `storms.py`, `losses.py`, `scs.py`, `hydrographs.py`, `rational.py`.
+**Work:** Implement every remaining body in those three modules: `Catchment`'s derived properties and validation (`area_ha`, `require()`, …); `Scenario`'s `fingerprint()`, `to_dict()`, `describe()` and any defaulting; `RunResult`/`CatchmentEventResult`/`HydrographRow` construction, the long-format flattening, `run_scenario` and `compare_runs`. `Scenario.fingerprint()` must be **stable across processes** (no `hash()`, which is salted per interpreter run) because task 5.2 uses scenarios to version runs that persist in a GeoPackage.
+**Scope fence:** Do not touch `storage.py` — that is task 6.1. Do not import QGIS or NumPy. Do not change any signature without reporting it.
+**Output:** Complete `catchment.py`, `scenario.py`, `results.py`; `tests/test_catchment.py`, `tests/test_scenario.py`, `tests/test_results.py`.
+**Acceptance:** `pytest tests/` passes; `grep -c "raise NotImplementedError"` returns 0 for all three modules; a test asserts `Scenario.fingerprint()` is identical across two separate interpreter processes for the same inputs and differs when any recorded choice changes; a test builds a two-catchment, two-return-period `RunResult` and asserts the long-format hydrograph rows round-trip.
+**Depends on:** 1.2, 1.3, 1.4, 1.5
+
 ### Task 1.6 [model: claude-sonnet-5 | effort: high]
 **Context:** For a free plugin competing with commercial software, demonstrable agreement with published worked examples is the entire credibility argument. The validation document must be generated from the test suite so it can never drift from the code.
 **Inputs:** All test files from tasks 1.2–1.5.

@@ -2,12 +2,35 @@
 
 Renders the fixed seven-step workflow (register DEM -> derive terrain ->
 define catchments -> assign parameters -> assign rainfall -> run ->
-results, see :mod:`qdrainage.gui.workflow`) and hosts the one step this
-task implements end to end: manual catchment drawing. Every other step is a
-clearly-marked placeholder -- pour-point delineation (task 4.2), catchment
-parameter derivation (task 4.3), the rainfall panel (task 5.1) and the
-results tabs (task 5.4) are all out of this task's scope and are left as
-disabled, labelled sections rather than stubbed-out behaviour.
+results, see :mod:`qdrainage.gui.workflow`) and hosts manual catchment
+drawing (task 4.1) plus pour-point delineation and the terrain-comparison
+overlay (task 4.2). Every other step is a clearly-marked placeholder --
+catchment parameter derivation (task 4.3), the rainfall panel (task 5.1)
+and the results tabs (task 5.4) are all out of this task's scope and are
+left as disabled, labelled sections rather than stubbed-out behaviour.
+
+Pour-point delineation and the comparison overlay
+----------------------------------------------------
+:meth:`QDrainageDock._on_pour_point_picked` is the pour-point counterpart of
+manual drawing's :meth:`_on_polygon_finished`: it turns one canvas click
+into a catchment by snapping to the best nearby accumulation cell
+(:func:`qdrainage.terrain.watershed.snap_pour_point`), tracing the upstream
+mask (:func:`~qdrainage.terrain.watershed.upstream_mask`) and polygonising
+it (:func:`~qdrainage.terrain.watershed.polygonize_mask`). It requires a
+Flow Direction and a Flow Accumulation raster to be loaded in the "Pour
+Point Delineation" group -- these are the rasters task 3.2's Processing
+algorithms write, chosen explicitly here rather than assumed, since this
+dock does not itself track whether terrain was derived for the current
+model (see :meth:`_current_model_state`).
+
+"Compare to Terrain-Derived" reuses the same click-to-delineate machinery
+against an *existing* catchment's assumed outlet, and only ever *adds* a
+new, separate divergence layer to the project
+(:meth:`_add_comparison_layer`) -- it is built on
+:func:`qdrainage.terrain.watershed.compare_catchments`, which is pure set
+arithmetic on two boolean masks and never mutates either one. Nothing in
+:meth:`_compare_from_point` calls :meth:`~qdrainage.model.gpkg.ModelGeoPackage.write_catchment`,
+so the drawn catchment being compared is never rewritten.
 
 Built entirely in Python: no ``.ui`` file, no ``.qrc``/``resources.py`` --
 PyQt6 (which QGIS 3.40 links against) has no ``pyrcc``, so any icon this
@@ -51,9 +74,15 @@ This module imports ``qgis.core``, ``qgis.gui`` and ``qgis.PyQt`` at module
 level and so cannot be imported, let alone instantiated, in the QGIS-free
 environment this task was built in. Every piece of logic that *can* be
 tested without QGIS -- the overlap/coverage arithmetic, the workflow
-gating -- has already been pulled out into :mod:`qdrainage.gui.geometry`
-and :mod:`qdrainage.gui.workflow` and is genuinely unit tested there; this
-module is intentionally thin glue on top of both. See the task's reporting
+gating, and (task 4.2) the upstream trace, the snap tie-break, the
+polygon boundary tracer and the comparison set arithmetic -- has already
+been pulled out into :mod:`qdrainage.gui.geometry`,
+:mod:`qdrainage.gui.workflow` and :mod:`qdrainage.terrain.watershed` and is
+genuinely unit tested there; this module (and
+:mod:`qdrainage.gui.tools.pour_point`) is intentionally thin glue on top of
+all three -- raster I/O via ``QgsRasterLayer``/``QgsRasterBlock``, the pixel
+grid <-> world coordinate arithmetic, and building the resulting
+``QgsGeometry``/``QgsVectorLayer`` objects. See the task's reporting
 contract for exactly what was and was not verified.
 """
 
@@ -62,19 +91,25 @@ from __future__ import annotations
 import hashlib
 import os
 import uuid
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 from qgis.core import (
     Qgis,
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
+    QgsFeature,
     QgsGeometry,
     QgsPointXY,
     QgsProject,
     QgsRasterLayer,
+    QgsVectorLayer,
 )
+from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QDockWidget,
     QFileDialog,
     QGroupBox,
@@ -83,14 +118,26 @@ from qgis.PyQt.QtWidgets import (
     QListWidget,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from ..hydrology.catchment import Catchment, Point2D
 from ..model.gpkg import ModelError, ModelGeoPackage, SchemaVersionError
-from .geometry import coverage_diagnostic, detect_overlaps
+from ..terrain import (
+    DEFAULT_SNAP_RADIUS_CELLS,
+    InvalidGridError,
+    InvalidParameterError,
+    TerrainError,
+    compare_catchments,
+    polygonize_mask,
+    snap_pour_point,
+    upstream_mask,
+)
+from .geometry import coverage_diagnostic, detect_overlaps, polygon_area
 from .tools.draw_catchment import DrawCatchmentTool
+from .tools.pour_point import PourPointTool
 from .workflow import BlockedReason, ModelState, WorkflowStep, compute_step_statuses
 
 __all__ = ["QDrainageDock"]
@@ -112,6 +159,13 @@ class QDrainageDock(QDockWidget):
 
         self._draw_tool: Optional[DrawCatchmentTool] = None
         self._previous_map_tool = None
+
+        # Pour-point delineation / comparison overlay (task 4.2).
+        self._pour_point_tool: Optional[PourPointTool] = None
+        self._pour_point_previous_tool = None
+        self._pour_point_mode: Optional[str] = None  # "delineate" or "compare"
+        self._direction_layer: Optional[QgsRasterLayer] = None
+        self._accumulation_layer: Optional[QgsRasterLayer] = None
 
         # WorkflowStep -> display QLabel, built once in _build_ui.
         self._step_labels: Dict[WorkflowStep, QLabel] = {}
@@ -170,6 +224,7 @@ class QDrainageDock(QDockWidget):
         layout.addWidget(self._build_workflow_group())
         layout.addWidget(self._build_dem_group())
         layout.addWidget(self._build_catchments_group())
+        layout.addWidget(self._build_pour_point_group())
         layout.addWidget(self._build_placeholder_group(WorkflowStep.ASSIGN_PARAMETERS))
         layout.addWidget(self._build_placeholder_group(WorkflowStep.ASSIGN_RAINFALL))
         layout.addWidget(self._build_placeholder_group(WorkflowStep.RUN))
@@ -289,6 +344,84 @@ class QDrainageDock(QDockWidget):
         self._overlap_list.setSelectionMode(QAbstractItemView.NoSelection)
         self._overlap_list.setMaximumHeight(100)
         layout.addWidget(self._overlap_list)
+
+        return group
+
+    def _build_pour_point_group(self) -> QGroupBox:
+        group = QGroupBox(self.tr("Pour Point Delineation"), self)
+        layout = QVBoxLayout(group)
+
+        note = QLabel(
+            self.tr(
+                "Requires a Flow Direction and a Flow Accumulation raster "
+                "(from the Terrain Processing algorithms)."
+            ),
+            group,
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        self._direction_label = QLabel(self.tr("Flow direction: not set."), group)
+        self._direction_label.setWordWrap(True)
+        layout.addWidget(self._direction_label)
+        direction_button = QPushButton(self.tr("Browse Flow Direction..."), group)
+        direction_button.clicked.connect(self._on_browse_direction_clicked)
+        layout.addWidget(direction_button)
+
+        self._accumulation_label = QLabel(self.tr("Flow accumulation: not set."), group)
+        self._accumulation_label.setWordWrap(True)
+        layout.addWidget(self._accumulation_label)
+        accumulation_button = QPushButton(self.tr("Browse Flow Accumulation..."), group)
+        accumulation_button.clicked.connect(self._on_browse_accumulation_clicked)
+        layout.addWidget(accumulation_button)
+
+        radius_row = QHBoxLayout()
+        radius_row.addWidget(QLabel(self.tr("Snap radius (cells):"), group))
+        self._radius_spin = QSpinBox(group)
+        self._radius_spin.setRange(0, 25)
+        self._radius_spin.setValue(DEFAULT_SNAP_RADIUS_CELLS)
+        self._radius_spin.setToolTip(
+            self.tr(
+                "The click is snapped to the highest-accumulation cell within "
+                "this many cells; 0 disables snapping."
+            )
+        )
+        radius_row.addWidget(self._radius_spin)
+        layout.addLayout(radius_row)
+
+        delineate_button = QPushButton(self.tr("Delineate from Pour Point"), group)
+        delineate_button.setCheckable(True)
+        delineate_button.setToolTip(
+            self.tr("Click on the canvas to delineate a catchment from that pour point.")
+        )
+        delineate_button.toggled.connect(self._on_delineate_toggled)
+        self._delineate_button = delineate_button
+        layout.addWidget(delineate_button)
+
+        self._pour_point_status_label = QLabel(self.tr("No pour point delineated yet."), group)
+        self._pour_point_status_label.setWordWrap(True)
+        layout.addWidget(self._pour_point_status_label)
+
+        compare_note = QLabel(
+            self.tr(
+                "Compare an existing catchment to its terrain-derived "
+                "outline. The next click is treated as that catchment's "
+                "outlet; the drawn catchment is never modified -- the "
+                "divergence is added as new layer(s)."
+            ),
+            group,
+        )
+        compare_note.setWordWrap(True)
+        layout.addWidget(compare_note)
+
+        self._compare_combo = QComboBox(group)
+        layout.addWidget(self._compare_combo)
+
+        compare_button = QPushButton(self.tr("Compare to Terrain-Derived"), group)
+        compare_button.setCheckable(True)
+        compare_button.toggled.connect(self._on_compare_toggled)
+        self._compare_button = compare_button
+        layout.addWidget(compare_button)
 
         return group
 
@@ -434,6 +567,7 @@ class QDrainageDock(QDockWidget):
 
     def _set_model(self, model: ModelGeoPackage, path: str) -> None:
         self._deactivate_draw_tool()
+        self._deactivate_pour_point_tool()
         if self._model is not None:
             try:
                 self._model.close()
@@ -622,6 +756,473 @@ class QDrainageDock(QDockWidget):
             pass
 
     # ------------------------------------------------------------------
+    # Pour-point delineation and comparison overlay (task 4.2)
+    # ------------------------------------------------------------------
+
+    def _on_browse_direction_clicked(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            self.tr("Flow Direction Raster"),
+            "",
+            self.tr("Raster files (*.tif *.tiff *.asc *.img);;All files (*)"),
+        )
+        if not path:
+            return
+        layer = QgsRasterLayer(path, "flow_direction")
+        if not layer.isValid():
+            QMessageBox.warning(
+                self,
+                self.tr("Flow Direction Raster"),
+                self.tr("'{0}' is not a readable raster.").format(path),
+            )
+            return
+        self._direction_layer = layer
+        self._direction_label.setText(self.tr("Flow direction: {0}").format(path))
+
+    def _on_browse_accumulation_clicked(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            self.tr("Flow Accumulation Raster"),
+            "",
+            self.tr("Raster files (*.tif *.tiff *.asc *.img);;All files (*)"),
+        )
+        if not path:
+            return
+        layer = QgsRasterLayer(path, "flow_accumulation")
+        if not layer.isValid():
+            QMessageBox.warning(
+                self,
+                self.tr("Flow Accumulation Raster"),
+                self.tr("'{0}' is not a readable raster.").format(path),
+            )
+            return
+        self._accumulation_layer = layer
+        self._accumulation_label.setText(self.tr("Flow accumulation: {0}").format(path))
+
+    def _on_delineate_toggled(self, checked: bool) -> None:
+        if not checked:
+            self._deactivate_pour_point_tool()
+            return
+        if self._model is None:
+            self._warn_and_untoggle(
+                self._delineate_button,
+                self.tr("Delineate from Pour Point"),
+                self.tr("Create or open a model first."),
+            )
+            return
+        if self._direction_layer is None or self._accumulation_layer is None:
+            self._warn_and_untoggle(
+                self._delineate_button,
+                self.tr("Delineate from Pour Point"),
+                self.tr("Load a Flow Direction and a Flow Accumulation raster first."),
+            )
+            return
+        if self._compare_button.isChecked():
+            self._compare_button.setChecked(False)
+        self._activate_pour_point_tool("delineate")
+
+    def _on_compare_toggled(self, checked: bool) -> None:
+        if not checked:
+            self._deactivate_pour_point_tool()
+            return
+        if self._model is None or self._selected_compare_catchment_id() is None:
+            self._warn_and_untoggle(
+                self._compare_button,
+                self.tr("Compare to Terrain-Derived"),
+                self.tr("Select a catchment to compare first."),
+            )
+            return
+        if self._direction_layer is None or self._accumulation_layer is None:
+            self._warn_and_untoggle(
+                self._compare_button,
+                self.tr("Compare to Terrain-Derived"),
+                self.tr("Load a Flow Direction and a Flow Accumulation raster first."),
+            )
+            return
+        if self._delineate_button.isChecked():
+            self._delineate_button.setChecked(False)
+        self._activate_pour_point_tool("compare")
+
+    def _warn_and_untoggle(self, button: QPushButton, title: str, text: str) -> None:
+        QMessageBox.warning(self, title, text)
+        button.setChecked(False)
+
+    def _activate_pour_point_tool(self, mode: str) -> None:
+        canvas = self.iface.mapCanvas()
+        self._pour_point_mode = mode
+        if self._pour_point_tool is None:
+            self._pour_point_tool = PourPointTool(
+                canvas,
+                on_picked=self._on_pour_point_picked,
+                on_deactivated=self._on_pour_point_tool_deactivated,
+            )
+        if canvas.mapTool() is not self._pour_point_tool:
+            self._pour_point_previous_tool = canvas.mapTool()
+            canvas.setMapTool(self._pour_point_tool)
+
+    def _deactivate_pour_point_tool(self) -> None:
+        if self._pour_point_tool is None:
+            return
+        canvas = self.iface.mapCanvas()
+        if canvas.mapTool() is self._pour_point_tool:
+            # Triggers PourPointTool.deactivate(), which drops the marker
+            # and calls _on_pour_point_tool_deactivated below.
+            if self._pour_point_previous_tool is not None:
+                canvas.setMapTool(self._pour_point_previous_tool)
+            else:
+                canvas.unsetMapTool(self._pour_point_tool)
+        self._pour_point_previous_tool = None
+        self._pour_point_mode = None
+
+    def _on_pour_point_tool_deactivated(self) -> None:
+        # However deactivation happened (either button toggled off, the
+        # user picking a different tool, or the dock closing), keep both
+        # checkable buttons in sync -- same rationale as
+        # _on_draw_tool_deactivated.
+        if self._delineate_button.isChecked():
+            self._delineate_button.setChecked(False)
+        if self._compare_button.isChecked():
+            self._compare_button.setChecked(False)
+
+    def _on_pour_point_picked(self, point: QgsPointXY) -> None:
+        if self._pour_point_mode == "delineate":
+            self._delineate_from_point(point)
+        elif self._pour_point_mode == "compare":
+            self._compare_from_point(point)
+
+    def _selected_compare_catchment_id(self) -> Optional[str]:
+        index = self._compare_combo.currentIndex()
+        if index < 0:
+            return None
+        return self._compare_combo.itemData(index)
+
+    # -- raster / grid arithmetic ----------------------------------------
+    #
+    # Deliberately simple, not performance-tuned: this reads a whole raster
+    # via QgsRasterBlock.value() one pixel at a time rather than batching
+    # through GDAL directly, and _rasterize_polygon tests one QgsGeometry
+    # containment per pixel centre. Both are fine for the DEM sizes an
+    # interactive single-click delineation is used on and neither has been
+    # run against a live QGIS session -- see the module docstring and the
+    # task's reporting contract.
+
+    def _read_raster_array(self, layer: QgsRasterLayer) -> np.ndarray:
+        provider = layer.dataProvider()
+        width = layer.width()
+        height = layer.height()
+        extent = layer.extent()
+        block = provider.block(1, extent, width, height)
+        has_nodata = provider.sourceHasNoDataValue(1)
+        nodata = provider.sourceNoDataValue(1) if has_nodata else None
+        values = np.empty((height, width), dtype=np.float64)
+        for row in range(height):
+            for col in range(width):
+                values[row, col] = block.value(col, row)
+        if nodata is not None:
+            values[values == nodata] = np.nan
+        return values
+
+    def _read_direction_array(self, layer: QgsRasterLayer) -> np.ndarray:
+        # D8 codes use 0 (NO_FLOW) for both nodata and "no downstream
+        # neighbour" -- see qdrainage.terrain.codes -- so a nodata cell here
+        # collapses to the same code a genuine sink would have, which is
+        # exactly the terrain package's own convention.
+        values = self._read_raster_array(layer)
+        return np.nan_to_num(values, nan=0.0).astype(np.uint8)
+
+    def _world_to_grid(self, layer: QgsRasterLayer, point: QgsPointXY) -> Tuple[int, int]:
+        extent = layer.extent()
+        width = layer.width()
+        height = layer.height()
+        pixel_width = extent.width() / width
+        pixel_height = extent.height() / height
+        col = int((point.x() - extent.xMinimum()) / pixel_width)
+        row = int((extent.yMaximum() - point.y()) / pixel_height)
+        col = max(0, min(width - 1, col))
+        row = max(0, min(height - 1, row))
+        return row, col
+
+    def _transform_to_layer_crs(self, point: QgsPointXY, layer: QgsRasterLayer) -> QgsPointXY:
+        canvas_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
+        layer_crs = layer.crs()
+        if canvas_crs.authid() == layer_crs.authid():
+            return QgsPointXY(point)
+        transform = QgsCoordinateTransform(canvas_crs, layer_crs, QgsProject.instance())
+        return transform.transform(QgsPointXY(point))
+
+    def _grid_ring_to_model_crs(
+        self, layer: QgsRasterLayer, ring: Sequence[Tuple[float, float]]
+    ) -> List[Tuple[float, float]]:
+        """Convert a :func:`~qdrainage.terrain.watershed.polygonize_mask`
+        ring (pixel-corner ``(column, row)`` coordinates, see that
+        function's docstring) to ``(x, y)`` world coordinates in the model's
+        CRS."""
+        extent = layer.extent()
+        width = layer.width()
+        height = layer.height()
+        pixel_width = extent.width() / width
+        pixel_height = extent.height() / height
+        x0 = extent.xMinimum()
+        y0 = extent.yMaximum()
+        points = [
+            QgsPointXY(x0 + gx * pixel_width, y0 - gy * pixel_height) for gx, gy in ring
+        ]
+
+        raster_crs = layer.crs()
+        model_crs_authid = "EPSG:{0}".format(self._model.srs_id)
+        if raster_crs.authid() == model_crs_authid:
+            return [(p.x(), p.y()) for p in points]
+        model_crs = QgsCoordinateReferenceSystem(model_crs_authid)
+        transform = QgsCoordinateTransform(raster_crs, model_crs, QgsProject.instance())
+        return [(pt.x(), pt.y()) for pt in (transform.transform(p) for p in points)]
+
+    def _rasterize_polygon(
+        self, layer: QgsRasterLayer, ring: Sequence[Tuple[float, float]]
+    ) -> np.ndarray:
+        """Boolean mask, same grid as ``layer``, of every pixel whose centre
+        falls inside ``ring`` (a catchment ring in the model's CRS, e.g. from
+        :meth:`~qdrainage.model.gpkg.ModelGeoPackage.read_catchment`) -- the
+        mirror image of :meth:`_grid_ring_to_model_crs`, so the two agree on
+        which CRS a "world" ring is expressed in at each end of the pipeline.
+        """
+        width = layer.width()
+        height = layer.height()
+        extent = layer.extent()
+        pixel_width = extent.width() / width
+        pixel_height = extent.height() / height
+
+        points = [QgsPointXY(x, y) for x, y in ring]
+        model_crs_authid = "EPSG:{0}".format(self._model.srs_id)
+        raster_crs = layer.crs()
+        if raster_crs.authid() != model_crs_authid:
+            model_crs = QgsCoordinateReferenceSystem(model_crs_authid)
+            transform = QgsCoordinateTransform(model_crs, raster_crs, QgsProject.instance())
+            points = [transform.transform(p) for p in points]
+
+        geom = QgsGeometry.fromPolygonXY([points])
+        mask = np.zeros((height, width), dtype=bool)
+        for row in range(height):
+            y = extent.yMaximum() - (row + 0.5) * pixel_height
+            for col in range(width):
+                x = extent.xMinimum() + (col + 0.5) * pixel_width
+                if geom.contains(QgsPointXY(x, y)):
+                    mask[row, col] = True
+        return mask
+
+    def _add_comparison_layer(
+        self, name: str, rings: Sequence[Sequence[Tuple[float, float]]], color_hex: str
+    ) -> QgsVectorLayer:
+        """Add a new, separate memory layer for a divergence polygon set.
+
+        Never touches the ``catchments`` table -- this is purely additive,
+        which is how the comparison overlay guarantees it never overwrites
+        the drawn catchment's own geometry (see the module docstring).
+        """
+        model_crs_authid = "EPSG:{0}".format(self._model.srs_id)
+        layer = QgsVectorLayer(
+            "Polygon?crs={0}".format(model_crs_authid), name, "memory"
+        )
+        provider = layer.dataProvider()
+        features = []
+        for ring in rings:
+            feature = QgsFeature()
+            feature.setGeometry(
+                QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in ring]])
+            )
+            features.append(feature)
+        provider.addFeatures(features)
+        layer.updateExtents()
+        renderer = layer.renderer()
+        if renderer is not None:
+            symbol = renderer.symbol()
+            if symbol is not None:
+                symbol.setColor(QColor(color_hex))
+        QgsProject.instance().addMapLayer(layer)
+        return layer
+
+    # -- delineate ---------------------------------------------------------
+
+    def _delineate_from_point(self, point: QgsPointXY) -> None:
+        if self._model is None or self._direction_layer is None or self._accumulation_layer is None:
+            return  # guarded already by _on_delineate_toggled; defensive only
+
+        try:
+            raster_point = self._transform_to_layer_crs(point, self._direction_layer)
+            row, col = self._world_to_grid(self._accumulation_layer, raster_point)
+            accumulation_array = self._read_raster_array(self._accumulation_layer)
+            direction_array = self._read_direction_array(self._direction_layer)
+            snap = snap_pour_point(
+                accumulation_array, row, col, radius_cells=self._radius_spin.value()
+            )
+            mask = upstream_mask(direction_array, snap.row, snap.col)
+            rings = polygonize_mask(mask)
+        except (InvalidGridError, InvalidParameterError, TerrainError) as exc:
+            self.iface.messageBar().pushMessage(
+                self.tr("Pour Point"),
+                self.tr("Delineation failed: {0}").format(exc),
+                level=Qgis.Warning,
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - never crash the dock on a click
+            self.iface.messageBar().pushMessage(
+                self.tr("Pour Point"),
+                self.tr("Could not read the terrain rasters: {0}").format(exc),
+                level=Qgis.Critical,
+            )
+            return
+
+        if not rings:
+            self.iface.messageBar().pushMessage(
+                self.tr("Pour Point"),
+                self.tr("The delineated catchment is empty; nothing was saved."),
+                level=Qgis.Warning,
+            )
+            return
+
+        world_rings = [self._grid_ring_to_model_crs(self._direction_layer, r) for r in rings]
+        largest = max(world_rings, key=polygon_area)
+
+        outlet_world = self._grid_ring_to_model_crs(
+            self._direction_layer, [(snap.col + 0.5, snap.row + 0.5)]
+        )[0]
+
+        geom = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in largest]])
+        if geom.isEmpty() or geom.area() <= 0.0:
+            self.iface.messageBar().pushMessage(
+                self.tr("Pour Point"),
+                self.tr("The delineated catchment is degenerate (zero area) and was not saved."),
+                level=Qgis.Warning,
+            )
+            return
+
+        centroid_point = geom.centroid().asPoint()
+        catchment = Catchment(
+            id=str(uuid.uuid4()),
+            name=self.tr("Pour Point Catchment {0}").format(
+                len(self._model.list_catchment_ids()) + 1
+            ),
+            area_m2=geom.area(),
+            perimeter_m=geom.length(),
+            centroid=Point2D(centroid_point.x(), centroid_point.y()),
+            outlet=Point2D(outlet_world[0], outlet_world[1]),
+        )
+        self._model.write_catchment(catchment, [tuple(largest)])
+        self._refresh_catchments_layer_in_project()
+        self._refresh_all()
+
+        click_text = (
+            self.tr("nodata")
+            if snap.click_accumulation is None
+            else "{0:.1f}".format(snap.click_accumulation)
+        )
+        self._pour_point_status_label.setText(
+            self.tr(
+                "Snapped {0:.1f} cell(s) to accumulation {1:.1f} (clicked "
+                "cell accumulation: {2})."
+            ).format(snap.snap_distance_cells, snap.accumulation, click_text)
+        )
+        self.iface.messageBar().pushMessage(
+            self.tr("QDrainage"),
+            self.tr(
+                "Delineated '{0}' from a pour point (snapped {1:.1f} cell(s))."
+            ).format(catchment.name, snap.snap_distance_cells),
+            level=Qgis.Info,
+        )
+
+    # -- compare to terrain-derived -----------------------------------------
+
+    def _compare_from_point(self, point: QgsPointXY) -> None:
+        if self._model is None or self._direction_layer is None or self._accumulation_layer is None:
+            return  # guarded already by _on_compare_toggled; defensive only
+
+        catchment_id = self._selected_compare_catchment_id()
+        if catchment_id is None:
+            return
+
+        try:
+            catchment, rings = self._model.read_catchment(catchment_id)
+        except Exception as exc:  # noqa: BLE001 - never crash the dock on a click
+            self.iface.messageBar().pushMessage(
+                self.tr("Compare to Terrain-Derived"),
+                self.tr("Could not read '{0}': {1}").format(catchment_id, exc),
+                level=Qgis.Critical,
+            )
+            return
+
+        try:
+            raster_point = self._transform_to_layer_crs(point, self._direction_layer)
+            row, col = self._world_to_grid(self._accumulation_layer, raster_point)
+            accumulation_array = self._read_raster_array(self._accumulation_layer)
+            direction_array = self._read_direction_array(self._direction_layer)
+            snap = snap_pour_point(
+                accumulation_array, row, col, radius_cells=self._radius_spin.value()
+            )
+            derived_mask = upstream_mask(direction_array, snap.row, snap.col)
+            drawn_mask = self._rasterize_polygon(self._direction_layer, rings[0])
+            # Pure set arithmetic -- reads drawn_mask/derived_mask, never
+            # writes to them; see qdrainage.terrain.watershed.compare_catchments.
+            comparison = compare_catchments(drawn_mask, derived_mask)
+        except (InvalidGridError, InvalidParameterError, TerrainError) as exc:
+            self.iface.messageBar().pushMessage(
+                self.tr("Compare to Terrain-Derived"),
+                self.tr("Comparison failed: {0}").format(exc),
+                level=Qgis.Warning,
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - never crash the dock on a click
+            self.iface.messageBar().pushMessage(
+                self.tr("Compare to Terrain-Derived"),
+                self.tr("Could not read the terrain rasters: {0}").format(exc),
+                level=Qgis.Critical,
+            )
+            return
+
+        # `rings` (the drawn catchment straight from the GeoPackage) is read
+        # above and never passed to write_catchment or otherwise written
+        # back anywhere in this method -- only new, separate memory layers
+        # are created below. This is the "never overwrites the drawn
+        # geometry" guarantee from the module docstring.
+        added_any = False
+        if bool(comparison.drawn_only.any()):
+            drawn_only_rings = [
+                self._grid_ring_to_model_crs(self._direction_layer, r)
+                for r in polygonize_mask(comparison.drawn_only)
+            ]
+            if drawn_only_rings:
+                self._add_comparison_layer(
+                    self.tr("{0}: drawn only").format(catchment.name),
+                    drawn_only_rings,
+                    "#e06666",
+                )
+                added_any = True
+        if bool(comparison.derived_only.any()):
+            derived_only_rings = [
+                self._grid_ring_to_model_crs(self._direction_layer, r)
+                for r in polygonize_mask(comparison.derived_only)
+            ]
+            if derived_only_rings:
+                self._add_comparison_layer(
+                    self.tr("{0}: terrain-derived only").format(catchment.name),
+                    derived_only_rings,
+                    "#6699e0",
+                )
+                added_any = True
+
+        if added_any:
+            message = self.tr(
+                "Compared '{0}' to its terrain-derived catchment: {1:.0%} "
+                "agreement (Jaccard). Divergence added as new layer(s); the "
+                "drawn catchment was not modified."
+            ).format(catchment.name, comparison.jaccard)
+        else:
+            message = self.tr(
+                "Compared '{0}' to its terrain-derived catchment: they "
+                "match exactly ({1:.0%} agreement). No divergence layer "
+                "was needed."
+            ).format(catchment.name, comparison.jaccard)
+        self.iface.messageBar().pushMessage(self.tr("QDrainage"), message, level=Qgis.Info)
+
+    # ------------------------------------------------------------------
     # Catchment list / overlap / coverage refresh
     # ------------------------------------------------------------------
 
@@ -634,6 +1235,7 @@ class QDrainageDock(QDockWidget):
         if self._model is None:
             self._catchment_count_label.setText(self.tr("0 catchment(s)."))
             self._coverage_label.setText(self.tr("Coverage: no model open."))
+            self._refresh_compare_combo(())
             return
 
         try:
@@ -644,6 +1246,7 @@ class QDrainageDock(QDockWidget):
         names: Dict[int, str] = {}
         rings = []
         areas = []
+        id_and_name: List[Tuple[str, str]] = []
         for index, catchment_id in enumerate(ids):
             try:
                 catchment, polygon_rings = self._model.read_catchment(catchment_id)
@@ -652,10 +1255,12 @@ class QDrainageDock(QDockWidget):
             names[index] = catchment.name
             rings.append(polygon_rings[0])
             areas.append(catchment.area_m2)
+            id_and_name.append((catchment_id, catchment.name))
 
         self._catchment_count_label.setText(
             self.tr("{0} catchment(s).").format(len(ids))
         )
+        self._refresh_compare_combo(id_and_name)
 
         overlaps = detect_overlaps(rings)
         for pair in overlaps:
@@ -699,12 +1304,27 @@ class QDrainageDock(QDockWidget):
                 )
             )
 
+    def _refresh_compare_combo(self, id_and_name: Sequence[Tuple[str, str]]) -> None:
+        previous_id = self._selected_compare_catchment_id()
+        self._compare_combo.blockSignals(True)
+        try:
+            self._compare_combo.clear()
+            for catchment_id, name in id_and_name:
+                self._compare_combo.addItem(name, catchment_id)
+            if previous_id is not None:
+                restored = self._compare_combo.findData(previous_id)
+                if restored >= 0:
+                    self._compare_combo.setCurrentIndex(restored)
+        finally:
+            self._compare_combo.blockSignals(False)
+
     # ------------------------------------------------------------------
     # Lifecycle: close / unload
     # ------------------------------------------------------------------
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API name
         self._deactivate_draw_tool()
+        self._deactivate_pour_point_tool()
         super().closeEvent(event)
 
     def prepare_for_unload(self) -> None:
@@ -712,6 +1332,7 @@ class QDrainageDock(QDockWidget):
         this dock is removed, so the map tool is deactivated and the model
         file is closed even if the dock was never explicitly closed first."""
         self._deactivate_draw_tool()
+        self._deactivate_pour_point_tool()
         if self._model is not None:
             try:
                 self._model.close()

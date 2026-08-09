@@ -26,6 +26,8 @@ from __future__ import annotations
 from enum import Enum
 from typing import Mapping
 
+from .errors import UnitConversionError
+
 __all__ = [
     "M_PER_FT",
     "FT_PER_M",
@@ -167,7 +169,7 @@ def m_to_ft(value_m: float) -> float:
     Returns:
         Length in feet.
     """
-    raise NotImplementedError
+    return value_m * FT_PER_M
 
 
 def ft_to_m(value_ft: float) -> float:
@@ -179,7 +181,7 @@ def ft_to_m(value_ft: float) -> float:
     Returns:
         Length in metres.
     """
-    raise NotImplementedError
+    return value_ft * M_PER_FT
 
 
 def m2_to_ha(value_m2: float) -> float:
@@ -191,7 +193,7 @@ def m2_to_ha(value_m2: float) -> float:
     Returns:
         Area in hectares.
     """
-    raise NotImplementedError
+    return value_m2 / M2_PER_HA
 
 
 def ha_to_m2(value_ha: float) -> float:
@@ -203,7 +205,7 @@ def ha_to_m2(value_ha: float) -> float:
     Returns:
         Area in square metres.
     """
-    raise NotImplementedError
+    return value_ha * M2_PER_HA
 
 
 def m2_to_acre(value_m2: float) -> float:
@@ -215,7 +217,7 @@ def m2_to_acre(value_m2: float) -> float:
     Returns:
         Area in acres.
     """
-    raise NotImplementedError
+    return value_m2 / M2_PER_ACRE
 
 
 def acre_to_m2(value_acre: float) -> float:
@@ -227,7 +229,7 @@ def acre_to_m2(value_acre: float) -> float:
     Returns:
         Area in square metres.
     """
-    raise NotImplementedError
+    return value_acre * M2_PER_ACRE
 
 
 def m2_to_km2(value_m2: float) -> float:
@@ -240,7 +242,7 @@ def m2_to_km2(value_m2: float) -> float:
         Area in square kilometres (the unit the SCS peak-discharge formula
         takes).
     """
-    raise NotImplementedError
+    return value_m2 / M2_PER_KM2
 
 
 def km2_to_m2(value_km2: float) -> float:
@@ -252,7 +254,7 @@ def km2_to_m2(value_km2: float) -> float:
     Returns:
         Area in square metres.
     """
-    raise NotImplementedError
+    return value_km2 * M2_PER_KM2
 
 
 def mm_to_in(value_mm: float) -> float:
@@ -264,7 +266,7 @@ def mm_to_in(value_mm: float) -> float:
     Returns:
         Depth in inches.
     """
-    raise NotImplementedError
+    return value_mm / MM_PER_IN
 
 
 def in_to_mm(value_in: float) -> float:
@@ -276,7 +278,7 @@ def in_to_mm(value_in: float) -> float:
     Returns:
         Depth in millimetres.
     """
-    raise NotImplementedError
+    return value_in * MM_PER_IN
 
 
 def mm_per_hr_to_in_per_hr(value_mm_per_hr: float) -> float:
@@ -288,7 +290,7 @@ def mm_per_hr_to_in_per_hr(value_mm_per_hr: float) -> float:
     Returns:
         Intensity in inches per hour.
     """
-    raise NotImplementedError
+    return value_mm_per_hr / MM_PER_IN
 
 
 def in_per_hr_to_mm_per_hr(value_in_per_hr: float) -> float:
@@ -300,7 +302,7 @@ def in_per_hr_to_mm_per_hr(value_in_per_hr: float) -> float:
     Returns:
         Intensity in millimetres per hour.
     """
-    raise NotImplementedError
+    return value_in_per_hr * MM_PER_IN
 
 
 def cumecs_to_cfs(value_m3_per_s: float) -> float:
@@ -312,7 +314,7 @@ def cumecs_to_cfs(value_m3_per_s: float) -> float:
     Returns:
         Discharge in ft3/s (cfs).
     """
-    raise NotImplementedError
+    return value_m3_per_s * CFS_PER_CMS
 
 
 def cfs_to_cumecs(value_ft3_per_s: float) -> float:
@@ -324,7 +326,7 @@ def cfs_to_cumecs(value_ft3_per_s: float) -> float:
     Returns:
         Discharge in m3/s.
     """
-    raise NotImplementedError
+    return value_ft3_per_s / CFS_PER_CMS
 
 
 def m3_to_ft3(value_m3: float) -> float:
@@ -336,7 +338,7 @@ def m3_to_ft3(value_m3: float) -> float:
     Returns:
         Volume in cubic feet.
     """
-    raise NotImplementedError
+    return value_m3 * FT3_PER_M3
 
 
 def ft3_to_m3(value_ft3: float) -> float:
@@ -348,7 +350,7 @@ def ft3_to_m3(value_ft3: float) -> float:
     Returns:
         Volume in cubic metres.
     """
-    raise NotImplementedError
+    return value_ft3 / FT3_PER_M3
 
 
 def m_per_s_to_ft_per_s(value_m_per_s: float) -> float:
@@ -361,7 +363,7 @@ def m_per_s_to_ft_per_s(value_m_per_s: float) -> float:
         Velocity in ft/s (the unit of the TR-55 shallow-concentrated flow
         velocity relations).
     """
-    raise NotImplementedError
+    return value_m_per_s * FT_PER_M
 
 
 def ft_per_s_to_m_per_s(value_ft_per_s: float) -> float:
@@ -373,7 +375,7 @@ def ft_per_s_to_m_per_s(value_ft_per_s: float) -> float:
     Returns:
         Velocity in m/s.
     """
-    raise NotImplementedError
+    return value_ft_per_s * M_PER_FT
 
 
 def minutes_to_hours(value_min: float) -> float:
@@ -385,7 +387,7 @@ def minutes_to_hours(value_min: float) -> float:
     Returns:
         Time in hours.
     """
-    raise NotImplementedError
+    return value_min / MINUTES_PER_HOUR
 
 
 def hours_to_minutes(value_hr: float) -> float:
@@ -397,7 +399,7 @@ def hours_to_minutes(value_hr: float) -> float:
     Returns:
         Time in minutes.
     """
-    raise NotImplementedError
+    return value_hr * MINUTES_PER_HOUR
 
 
 def minutes_to_seconds(value_min: float) -> float:
@@ -409,7 +411,7 @@ def minutes_to_seconds(value_min: float) -> float:
     Returns:
         Time in seconds (the unit hydrograph ordinates are timestamped in).
     """
-    raise NotImplementedError
+    return value_min * SECONDS_PER_MINUTE
 
 
 def seconds_to_minutes(value_s: float) -> float:
@@ -421,7 +423,7 @@ def seconds_to_minutes(value_s: float) -> float:
     Returns:
         Time in minutes.
     """
-    raise NotImplementedError
+    return value_s / SECONDS_PER_MINUTE
 
 
 def slope_fraction_to_percent(slope: float) -> float:
@@ -433,7 +435,7 @@ def slope_fraction_to_percent(slope: float) -> float:
     Returns:
         Slope in percent (the ``Y`` term of the SCS lag equation).
     """
-    raise NotImplementedError
+    return slope * 100.0
 
 
 def percent_to_slope_fraction(slope_percent: float) -> float:
@@ -445,7 +447,7 @@ def percent_to_slope_fraction(slope_percent: float) -> float:
     Returns:
         Slope as rise over run, dimensionless (m/m).
     """
-    raise NotImplementedError
+    return slope_percent / 100.0
 
 
 # --------------------------------------------------------------------------
@@ -477,7 +479,44 @@ def to_display(value_si: float, dimension: Dimension, system: UnitSystem) -> flo
         UnitConversionError: If the dimension/system pair has no defined
             conversion.
     """
-    raise NotImplementedError
+    if system == UnitSystem.SI:
+        if dimension == Dimension.AREA:
+            return m2_to_ha(value_si)
+        if dimension in (
+            Dimension.LENGTH,
+            Dimension.DEPTH,
+            Dimension.INTENSITY,
+            Dimension.FLOW,
+            Dimension.VOLUME,
+            Dimension.VELOCITY,
+            Dimension.SLOPE,
+            Dimension.TIME,
+        ):
+            return value_si
+        raise UnitConversionError(
+            "No SI display conversion defined for dimension {0!r}".format(dimension)
+        )
+    if system == UnitSystem.IMPERIAL:
+        if dimension == Dimension.LENGTH:
+            return m_to_ft(value_si)
+        if dimension == Dimension.AREA:
+            return m2_to_acre(value_si)
+        if dimension == Dimension.DEPTH:
+            return mm_to_in(value_si)
+        if dimension == Dimension.INTENSITY:
+            return mm_per_hr_to_in_per_hr(value_si)
+        if dimension == Dimension.FLOW:
+            return cumecs_to_cfs(value_si)
+        if dimension == Dimension.VOLUME:
+            return m3_to_ft3(value_si)
+        if dimension == Dimension.VELOCITY:
+            return m_per_s_to_ft_per_s(value_si)
+        if dimension in (Dimension.SLOPE, Dimension.TIME):
+            return value_si
+        raise UnitConversionError(
+            "No imperial display conversion defined for dimension {0!r}".format(dimension)
+        )
+    raise UnitConversionError("Unknown unit system {0!r}".format(system))
 
 
 def from_display(value_display: float, dimension: Dimension, system: UnitSystem) -> float:
@@ -500,7 +539,44 @@ def from_display(value_display: float, dimension: Dimension, system: UnitSystem)
         UnitConversionError: If the dimension/system pair has no defined
             conversion.
     """
-    raise NotImplementedError
+    if system == UnitSystem.SI:
+        if dimension == Dimension.AREA:
+            return ha_to_m2(value_display)
+        if dimension in (
+            Dimension.LENGTH,
+            Dimension.DEPTH,
+            Dimension.INTENSITY,
+            Dimension.FLOW,
+            Dimension.VOLUME,
+            Dimension.VELOCITY,
+            Dimension.SLOPE,
+            Dimension.TIME,
+        ):
+            return value_display
+        raise UnitConversionError(
+            "No SI display conversion defined for dimension {0!r}".format(dimension)
+        )
+    if system == UnitSystem.IMPERIAL:
+        if dimension == Dimension.LENGTH:
+            return ft_to_m(value_display)
+        if dimension == Dimension.AREA:
+            return acre_to_m2(value_display)
+        if dimension == Dimension.DEPTH:
+            return in_to_mm(value_display)
+        if dimension == Dimension.INTENSITY:
+            return in_per_hr_to_mm_per_hr(value_display)
+        if dimension == Dimension.FLOW:
+            return cfs_to_cumecs(value_display)
+        if dimension == Dimension.VOLUME:
+            return ft3_to_m3(value_display)
+        if dimension == Dimension.VELOCITY:
+            return ft_per_s_to_m_per_s(value_display)
+        if dimension in (Dimension.SLOPE, Dimension.TIME):
+            return value_display
+        raise UnitConversionError(
+            "No imperial display conversion defined for dimension {0!r}".format(dimension)
+        )
+    raise UnitConversionError("Unknown unit system {0!r}".format(system))
 
 
 def unit_label(dimension: Dimension, system: UnitSystem) -> str:
@@ -517,8 +593,38 @@ def unit_label(dimension: Dimension, system: UnitSystem) -> str:
         ``"m/s"``/``"ft/s"``, ``"m/m"`` and ``"min"``. The string is *not*
         translated -- the GUI wraps it in ``tr()``.
     """
-    raise NotImplementedError
+    try:
+        return DISPLAY_UNIT_LABELS[system][dimension]
+    except KeyError:
+        raise UnitConversionError(
+            "No unit label defined for dimension {0!r} in system {1!r}".format(
+                dimension, system
+            )
+        )
 
 
-DISPLAY_UNIT_LABELS: Mapping[UnitSystem, Mapping[Dimension, str]]
+DISPLAY_UNIT_LABELS: Mapping[UnitSystem, Mapping[Dimension, str]] = {
+    UnitSystem.SI: {
+        Dimension.LENGTH: "m",
+        Dimension.AREA: "ha",
+        Dimension.DEPTH: "mm",
+        Dimension.INTENSITY: "mm/hr",
+        Dimension.FLOW: "m3/s",
+        Dimension.VOLUME: "m3",
+        Dimension.VELOCITY: "m/s",
+        Dimension.SLOPE: "m/m",
+        Dimension.TIME: "min",
+    },
+    UnitSystem.IMPERIAL: {
+        Dimension.LENGTH: "ft",
+        Dimension.AREA: "acre",
+        Dimension.DEPTH: "in",
+        Dimension.INTENSITY: "in/hr",
+        Dimension.FLOW: "cfs",
+        Dimension.VOLUME: "ft3",
+        Dimension.VELOCITY: "ft/s",
+        Dimension.SLOPE: "m/m",
+        Dimension.TIME: "min",
+    },
+}
 """Lookup table backing :func:`unit_label`; populated by the implementing task."""

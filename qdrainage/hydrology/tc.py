@@ -24,9 +24,20 @@ Imports: :mod:`errors`, :mod:`units`. No QGIS, no Qt, no NumPy.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .errors import InsufficientDataError, InvalidParameterError
+from .units import (
+    ft_per_s_to_m_per_s,
+    hours_to_minutes,
+    m_to_ft,
+    mm_to_in,
+    seconds_to_minutes,
+    slope_fraction_to_percent,
+)
 
 __all__ = [
     "DEFAULT_MIN_TC_MINUTES",
@@ -181,7 +192,11 @@ class TR55FlowPath:
         Used only for a sanity check against
         :attr:`~qdrainage.hydrology.catchment.Catchment.longest_flow_path_m`.
         """
-        raise NotImplementedError
+        return (
+            sum(segment.length_m for segment in self.sheet)
+            + sum(segment.length_m for segment in self.shallow)
+            + sum(segment.length_m for segment in self.channel)
+        )
 
 
 @dataclass(frozen=True)
@@ -239,7 +254,19 @@ def kirpich_tc_minutes(longest_flow_path_m: float, path_slope: float) -> float:
     Raises:
         InvalidParameterError: If length or slope is not strictly positive.
     """
-    raise NotImplementedError
+    if longest_flow_path_m <= 0:
+        raise InvalidParameterError(
+            "kirpich_tc_minutes: longest_flow_path_m must be positive, "
+            "got {0!r}".format(longest_flow_path_m)
+        )
+    if path_slope <= 0:
+        raise InvalidParameterError(
+            "kirpich_tc_minutes: path_slope must be positive, got {0!r}".format(path_slope)
+        )
+
+    length_ft = m_to_ft(longest_flow_path_m)
+    tc_minutes = 0.0078 * length_ft ** 0.77 * path_slope ** -0.385
+    return tc_minutes
 
 
 def scs_lag_minutes(longest_flow_path_m: float, path_slope: float, cn: float) -> float:
@@ -267,7 +294,30 @@ def scs_lag_minutes(longest_flow_path_m: float, path_slope: float, cn: float) ->
     Raises:
         InvalidParameterError: If any input is outside its valid range.
     """
-    raise NotImplementedError
+    if longest_flow_path_m <= 0:
+        raise InvalidParameterError(
+            "scs_lag_minutes: longest_flow_path_m must be positive, "
+            "got {0!r}".format(longest_flow_path_m)
+        )
+    if path_slope <= 0:
+        raise InvalidParameterError(
+            "scs_lag_minutes: path_slope must be positive, got {0!r}".format(path_slope)
+        )
+    if not (30.0 <= cn <= 100.0):
+        raise InvalidParameterError(
+            "scs_lag_minutes: cn must be between 30 and 100, got {0!r}".format(cn)
+        )
+
+    length_ft = m_to_ft(longest_flow_path_m)
+    slope_percent = slope_fraction_to_percent(path_slope)
+    potential_retention_in = 1000.0 / cn - 10.0
+
+    lag_hours = (
+        length_ft ** 0.8
+        * (potential_retention_in + 1.0) ** 0.7
+        / (1900.0 * slope_percent ** 0.5)
+    )
+    return hours_to_minutes(lag_hours)
 
 
 def scs_lag_tc_minutes(longest_flow_path_m: float, path_slope: float, cn: float) -> float:
@@ -283,7 +333,8 @@ def scs_lag_tc_minutes(longest_flow_path_m: float, path_slope: float, cn: float)
     Returns:
         Time of concentration in minutes, unclamped.
     """
-    raise NotImplementedError
+    lag_minutes = scs_lag_minutes(longest_flow_path_m, path_slope, cn)
+    return lag_minutes / SCS_LAG_TO_TC_RATIO
 
 
 def tr55_sheet_flow_minutes(segment: SheetFlowSegment) -> float:
@@ -304,7 +355,41 @@ def tr55_sheet_flow_minutes(segment: SheetFlowSegment) -> float:
     Raises:
         InvalidParameterError: If slope, length, n or P2 is not positive.
     """
-    raise NotImplementedError
+    if segment.length_m <= 0:
+        raise InvalidParameterError(
+            "tr55_sheet_flow_minutes: length_m must be positive, "
+            "got {0!r}".format(segment.length_m)
+        )
+    if segment.slope <= 0:
+        raise InvalidParameterError(
+            "tr55_sheet_flow_minutes: slope must be positive, got {0!r}".format(segment.slope)
+        )
+    if segment.mannings_n <= 0:
+        raise InvalidParameterError(
+            "tr55_sheet_flow_minutes: mannings_n must be positive, "
+            "got {0!r}".format(segment.mannings_n)
+        )
+    if segment.p2_24h_mm <= 0:
+        raise InvalidParameterError(
+            "tr55_sheet_flow_minutes: p2_24h_mm must be positive, "
+            "got {0!r}".format(segment.p2_24h_mm)
+        )
+
+    length_ft = m_to_ft(segment.length_m)
+    if length_ft > 100.0:
+        warnings.warn(
+            "tr55_sheet_flow_minutes: sheet-flow length {0:.1f} ft exceeds the "
+            "TR-55 100 ft limit; capping at 100 ft for this reach.".format(length_ft),
+            stacklevel=2,
+        )
+        length_ft = 100.0
+
+    p2_in = mm_to_in(segment.p2_24h_mm)
+
+    travel_time_hours = 0.007 * (segment.mannings_n * length_ft) ** 0.8 / (
+        p2_in ** 0.5 * segment.slope ** 0.4
+    )
+    return hours_to_minutes(travel_time_hours)
 
 
 def tr55_shallow_concentrated_velocity_m_per_s(
@@ -324,7 +409,18 @@ def tr55_shallow_concentrated_velocity_m_per_s(
     Returns:
         Velocity in metres per second.
     """
-    raise NotImplementedError
+    if slope <= 0:
+        raise InvalidParameterError(
+            "tr55_shallow_concentrated_velocity_m_per_s: slope must be positive, "
+            "got {0!r}".format(slope)
+        )
+
+    if surface == ShallowFlowSurface.PAVED:
+        velocity_ft_per_s = 20.3282 * slope ** 0.5
+    else:
+        velocity_ft_per_s = 16.1345 * slope ** 0.5
+
+    return ft_per_s_to_m_per_s(velocity_ft_per_s)
 
 
 def tr55_shallow_concentrated_minutes(segment: ShallowConcentratedSegment) -> float:
@@ -339,7 +435,17 @@ def tr55_shallow_concentrated_minutes(segment: ShallowConcentratedSegment) -> fl
     Returns:
         Travel time in minutes.
     """
-    raise NotImplementedError
+    if segment.length_m <= 0:
+        raise InvalidParameterError(
+            "tr55_shallow_concentrated_minutes: length_m must be positive, "
+            "got {0!r}".format(segment.length_m)
+        )
+
+    velocity_m_per_s = tr55_shallow_concentrated_velocity_m_per_s(
+        segment.slope, segment.surface
+    )
+    travel_time_s = segment.length_m / velocity_m_per_s
+    return seconds_to_minutes(travel_time_s)
 
 
 def tr55_channel_velocity_m_per_s(
@@ -359,7 +465,22 @@ def tr55_channel_velocity_m_per_s(
     Returns:
         Velocity in metres per second.
     """
-    raise NotImplementedError
+    if hydraulic_radius_m <= 0:
+        raise InvalidParameterError(
+            "tr55_channel_velocity_m_per_s: hydraulic_radius_m must be positive, "
+            "got {0!r}".format(hydraulic_radius_m)
+        )
+    if slope <= 0:
+        raise InvalidParameterError(
+            "tr55_channel_velocity_m_per_s: slope must be positive, got {0!r}".format(slope)
+        )
+    if mannings_n <= 0:
+        raise InvalidParameterError(
+            "tr55_channel_velocity_m_per_s: mannings_n must be positive, "
+            "got {0!r}".format(mannings_n)
+        )
+
+    return (1.0 / mannings_n) * hydraulic_radius_m ** (2.0 / 3.0) * slope ** 0.5
 
 
 def tr55_channel_flow_minutes(segment: ChannelSegment) -> float:
@@ -371,7 +492,17 @@ def tr55_channel_flow_minutes(segment: ChannelSegment) -> float:
     Returns:
         Travel time in minutes.
     """
-    raise NotImplementedError
+    if segment.length_m <= 0:
+        raise InvalidParameterError(
+            "tr55_channel_flow_minutes: length_m must be positive, "
+            "got {0!r}".format(segment.length_m)
+        )
+
+    velocity_m_per_s = tr55_channel_velocity_m_per_s(
+        segment.hydraulic_radius_m, segment.slope, segment.mannings_n
+    )
+    travel_time_s = segment.length_m / velocity_m_per_s
+    return seconds_to_minutes(travel_time_s)
 
 
 def tr55_tc_minutes(flow_path: TR55FlowPath) -> float:
@@ -389,7 +520,21 @@ def tr55_tc_minutes(flow_path: TR55FlowPath) -> float:
     Raises:
         InsufficientDataError: If the flow path contains no segments at all.
     """
-    raise NotImplementedError
+    if not flow_path.sheet and not flow_path.shallow and not flow_path.channel:
+        raise InsufficientDataError(
+            "tr55_tc_minutes: flow path has no sheet, shallow-concentrated or "
+            "channel segments"
+        )
+
+    total_minutes = 0.0
+    for sheet_segment in flow_path.sheet:
+        total_minutes += tr55_sheet_flow_minutes(sheet_segment)
+    for shallow_segment in flow_path.shallow:
+        total_minutes += tr55_shallow_concentrated_minutes(shallow_segment)
+    for channel_segment in flow_path.channel:
+        total_minutes += tr55_channel_flow_minutes(channel_segment)
+
+    return total_minutes
 
 
 def apply_min_tc_floor(
@@ -406,7 +551,9 @@ def apply_min_tc_floor(
         ``True`` when the clamp changed it. Callers must propagate ``floored``
         into their result object rather than discarding it.
     """
-    raise NotImplementedError
+    if tc_minutes < min_tc_minutes:
+        return min_tc_minutes, True
+    return tc_minutes, False
 
 
 def lag_time_minutes(tc_minutes: float) -> float:
@@ -418,7 +565,7 @@ def lag_time_minutes(tc_minutes: float) -> float:
     Returns:
         Lag time in minutes. Used by the SCS unit hydrograph.
     """
-    raise NotImplementedError
+    return tc_minutes * SCS_LAG_TO_TC_RATIO
 
 
 def time_of_concentration(
@@ -457,7 +604,45 @@ def time_of_concentration(
             Missing inputs for the non-selected methods only produce ``None``
             entries in :attr:`TcResult.by_method` plus a note.
     """
-    raise NotImplementedError
+    by_method: Dict[TcMethod, Optional[float]] = {}
+    notes: List[str] = []
+
+    for candidate_method in (
+        TcMethod.KIRPICH,
+        TcMethod.SCS_LAG,
+        TcMethod.TR55_SEGMENTS,
+        TcMethod.USER_DEFINED,
+    ):
+        value, note = _evaluate_tc_method(
+            candidate_method,
+            longest_flow_path_m=longest_flow_path_m,
+            path_slope=path_slope,
+            cn=cn,
+            tr55_flow_path=tr55_flow_path,
+            user_tc_minutes=user_tc_minutes,
+        )
+        by_method[candidate_method] = value
+        if note is not None:
+            notes.append(note)
+
+    raw_tc_minutes = by_method.get(method)
+    if raw_tc_minutes is None:
+        raise InsufficientDataError(
+            "time_of_concentration: required inputs for method {0!r} are "
+            "missing".format(method.value)
+        )
+
+    tc_minutes, floored = apply_min_tc_floor(raw_tc_minutes, min_tc_minutes)
+
+    return TcResult(
+        method=method,
+        tc_minutes=tc_minutes,
+        raw_tc_minutes=raw_tc_minutes,
+        floored=floored,
+        min_tc_minutes=min_tc_minutes,
+        by_method=by_method,
+        notes=tuple(notes),
+    )
 
 
 def tc_by_all_methods(
@@ -480,7 +665,23 @@ def tc_by_all_methods(
         A mapping of every :class:`TcMethod` to its unclamped Tc in minutes, or
         ``None`` where the inputs for that method were not supplied.
     """
-    raise NotImplementedError
+    by_method: Dict[TcMethod, Optional[float]] = {}
+    for candidate_method in (
+        TcMethod.KIRPICH,
+        TcMethod.SCS_LAG,
+        TcMethod.TR55_SEGMENTS,
+        TcMethod.USER_DEFINED,
+    ):
+        value, _note = _evaluate_tc_method(
+            candidate_method,
+            longest_flow_path_m=longest_flow_path_m,
+            path_slope=path_slope,
+            cn=cn,
+            tr55_flow_path=tr55_flow_path,
+            user_tc_minutes=user_tc_minutes,
+        )
+        by_method[candidate_method] = value
+    return by_method
 
 
 def summarise_tc_methods(by_method: Mapping[TcMethod, Optional[float]]) -> Sequence[str]:
@@ -494,4 +695,68 @@ def summarise_tc_methods(by_method: Mapping[TcMethod, Optional[float]]) -> Seque
         One string per method, e.g. ``"kirpich: 12.4 min"``, in a stable order.
         The GUI wraps these in ``tr()``; nothing here is translated.
     """
-    raise NotImplementedError
+    lines: List[str] = []
+    for candidate_method in (
+        TcMethod.KIRPICH,
+        TcMethod.SCS_LAG,
+        TcMethod.TR55_SEGMENTS,
+        TcMethod.USER_DEFINED,
+    ):
+        if candidate_method not in by_method:
+            continue
+        value = by_method[candidate_method]
+        if value is None:
+            lines.append("{0}: n/a".format(candidate_method.value))
+        else:
+            lines.append("{0}: {1:.1f} min".format(candidate_method.value, value))
+    return tuple(lines)
+
+
+def _evaluate_tc_method(
+    method: TcMethod,
+    longest_flow_path_m: Optional[float],
+    path_slope: Optional[float],
+    cn: Optional[float],
+    tr55_flow_path: Optional[TR55FlowPath],
+    user_tc_minutes: Optional[float],
+) -> Tuple[Optional[float], Optional[str]]:
+    """Evaluate a single Tc method, tolerating missing inputs.
+
+    Returns a ``(value, note)`` pair: ``value`` is ``None`` (with an
+    explanatory ``note``) whenever the method's required inputs are absent or
+    it raises a validation error; otherwise ``note`` is ``None``.
+    """
+    if method == TcMethod.KIRPICH:
+        if longest_flow_path_m is None or path_slope is None:
+            return None, "kirpich: missing longest_flow_path_m or path_slope"
+        try:
+            return kirpich_tc_minutes(longest_flow_path_m, path_slope), None
+        except InvalidParameterError as exc:
+            return None, "kirpich: {0}".format(exc)
+
+    if method == TcMethod.SCS_LAG:
+        if longest_flow_path_m is None or path_slope is None or cn is None:
+            return None, "scs_lag: missing longest_flow_path_m, path_slope or cn"
+        try:
+            return scs_lag_tc_minutes(longest_flow_path_m, path_slope, cn), None
+        except InvalidParameterError as exc:
+            return None, "scs_lag: {0}".format(exc)
+
+    if method == TcMethod.TR55_SEGMENTS:
+        if tr55_flow_path is None:
+            return None, "tr55_segments: missing tr55_flow_path"
+        if not tr55_flow_path.sheet and not tr55_flow_path.shallow and not tr55_flow_path.channel:
+            return None, "tr55_segments: flow path has no segments"
+        try:
+            return tr55_tc_minutes(tr55_flow_path), None
+        except (InvalidParameterError, InsufficientDataError) as exc:
+            return None, "tr55_segments: {0}".format(exc)
+
+    if method == TcMethod.USER_DEFINED:
+        if user_tc_minutes is None:
+            return None, "user_defined: missing user_tc_minutes"
+        if user_tc_minutes <= 0:
+            return None, "user_defined: user_tc_minutes must be positive"
+        return user_tc_minutes, None
+
+    return None, "{0}: unrecognised Tc method".format(method)

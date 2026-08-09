@@ -45,7 +45,7 @@ The design was settled in full through a prior requirements interview; every dec
 
 ## Phase 0 — Scaffolding
 
-### Task 0.1 [model: claude-haiku-4-5 | effort: low]
+### Task 0.1 [model: claude-haiku-4-5 | effort: low] ✅ done 2026-08-09
 **Context:** QDrainage needs a QGIS plugin skeleton before any code can be loaded or tested. This is mechanical file creation from a known template — no design decisions remain.
 **Inputs:** Repository root `/home/user/Inflow.ai`, branch `claude/qgis-suds-drainage-plugin-cx5zp1`.
 **Work:** Create `qdrainage/metadata.txt` with exactly these fields: `name=QDrainage`, `qgisMinimumVersion=3.40`, `description=SuDS design and urban drainage modelling — flow direction, catchment delineation, Rational and SCS-CN peak flows and hydrographs`, `version=0.1.0`, `author`, `email`, `repository=https://github.com/7pka111223-jpg/Inflow.ai`, `tracker=https://github.com/7pka111223-jpg/Inflow.ai/issues`, `homepage`, `category=Plugins`, `icon=resources/icons/qdrainage.png`, `experimental=True`, `hasProcessingProvider=yes`, `tags=hydrology,drainage,SuDS,catchment,rainfall,runoff`, `changelog`. Do **not** set `qgisMaximumVersion`. Also create `qdrainage/__init__.py` with a `classFactory(iface)` stub, empty `qdrainage/{hydrology,terrain,provider,gui}/__init__.py`, `qdrainage/resources/icons/.gitkeep`, and a root `LICENSE` containing the full GPLv3 text.
@@ -54,7 +54,7 @@ The design was settled in full through a prior requirements interview; every dec
 **Acceptance:** `python -c "import configparser; c=configparser.ConfigParser(); c.read('qdrainage/metadata.txt'); print(c['general']['qgisMinimumVersion'])"` prints `3.40`; `grep -rc "qrc" qdrainage/ || true` returns no matches; `LICENSE` contains the string `GNU GENERAL PUBLIC LICENSE` and `Version 3`.
 **Depends on:** none
 
-### Task 0.2 [model: claude-haiku-4-5 | effort: low] [P]
+### Task 0.2 [model: claude-haiku-4-5 | effort: low] [P] ✅ done 2026-08-09
 **Context:** The architecture requires that `hydrology/` and `terrain/` never import QGIS, so they stay unit-testable in a bare Python process. That rule needs a test enforcing it from day one, plus the CI that runs it.
 **Inputs:** Repository root; the package layout from task 0.1.
 **Work:** Create `tests/test_no_qgis_imports.py` containing a test that runs `subprocess.run([sys.executable, "-c", "import qdrainage.hydrology, qdrainage.terrain"])` in a clean environment and asserts `returncode == 0`, plus a second test that walks every `.py` file under `qdrainage/hydrology/` and `qdrainage/terrain/` with `ast.parse` and asserts no `import`/`from` statement names a module starting with `qgis`, `PyQt5`, `PyQt6`, or `processing`. Create `pyproject.toml` declaring the project, `requires-python = ">=3.9"`, and a `[tool.pytest.ini_options]` section with `testpaths = ["tests"]`. Create `.github/workflows/test.yml` running `pytest tests/` on `ubuntu-latest` with Python 3.9 and 3.12 on push and pull request.

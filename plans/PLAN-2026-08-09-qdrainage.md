@@ -34,12 +34,12 @@ The design was settled in full through a prior requirements interview; every dec
 - **The shipped C-value starter table uses widely-agreed published ranges** (roofs, asphalt, gravel, grass by slope band) and is **not transcribed from any single copyrighted handbook**; the CN table is TR-55 Tables 2-2a–2-2d verbatim (USDA, public domain, cited). Settled in the interview. If wrong, affects task 4.5.
 - **No plugins.qgis.org account exists yet.** Task 6.4 therefore prepares the ZIP and documents the upload rather than performing it.
 
-## Open questions (answers change the plan)
+## Open questions — RESOLVED 2026-08-09 (answers below are binding)
 
-- **Alternating-block centring convention** — peak-centred (default in most US practice), or a user-settable peak position as a fraction of storm duration? Blocks task 5.2; the executor should implement peak-centred and expose the fraction as a parameter unless told otherwise.
-- **Pour-point snapping tolerance** — should a clicked pour point snap to the maximum-accumulation cell within a radius, and if so what radius (in cells or map units)? Blocks task 4.2; default assumption is snap-to-max-accumulation within 3 cells, user-adjustable.
-- **Print Layout Atlas** — should the PDF report use `QgsLayoutAtlas` over the catchments layer to emit one hydrograph sheet per catchment, or a single summary sheet? Blocks task 6.2; default assumption is a summary sheet plus an optional Atlas toggle.
-- **Which local drainage standard should the docs point users at for C values?** (Egyptian code, a specific state DOT manual, CIRIA C753, …) Affects the wording of task 4.5's docs page only — not blocking.
+- **Alternating-block centring convention** — **RESOLVED: peak-centred, with the peak position exposed as a user-settable fraction of storm duration defaulting to 0.5.** Applies to tasks 1.3 and 5.2.
+- **Pour-point snapping tolerance** — **RESOLVED: snap the clicked point to the maximum-accumulation cell within a 3-cell radius, with the radius user-adjustable (in cells).** Applies to task 4.2.
+- **Print Layout Atlas** — **RESOLVED: a single summary sheet by default, plus an optional `QgsLayoutAtlas` toggle that emits one detail sheet per catchment.** Applies to task 6.2.
+- **Local drainage standard for C values** — **RESOLVED: the docs point users at CIRIA C753 (The SuDS Manual, UK) as the reference standard**, while keeping the shipped `c_values.csv` an indicative starter set that is not transcribed from C753 or any other copyrighted source. Applies to task 4.5's docs wording only.
 
 ---
 

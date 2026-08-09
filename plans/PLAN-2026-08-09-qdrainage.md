@@ -131,7 +131,12 @@ This phase ships before any QGIS code, because it is the only part with a *corre
 **Acceptance:** `pytest tests/` passes; `grep -c "raise NotImplementedError"` returns 0 for all three modules; a test asserts `Scenario.fingerprint()` is identical across two separate interpreter processes for the same inputs and differs when any recorded choice changes; a test builds a two-catchment, two-return-period `RunResult` and asserts the long-format hydrograph rows round-trip.
 **Depends on:** 1.2, 1.3, 1.4, 1.5
 
-### Task 1.6 [model: claude-sonnet-5 | effort: high]
+### Task 1.6 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-09
+
+> **Result:** 42 validation cases — **7 published, 35 analytic** — with the class shown in its own column. `docs/validation.md` regenerates byte-identically and CI diffs it. Phase 1 closed at **362 passing tests**.
+
+> **⚠ ENVIRONMENT CONSTRAINT affecting Phases 2-6.** The execution container has **no QGIS, no GDAL/OGR, no fiona and no `ogrinfo`** — only `sqlite3` and (installed during execution) NumPy. PyPI is reachable but QGIS is not pip-installable. Consequently every acceptance criterion phrased as "install into QGIS 3.40 and observe X" **cannot be executed during this build**; that code is written and statically checked only, with runtime verification deferred to task 6.3's `qgis/qgis:release-3_40` Docker CI job and to manual testing. Task 2.1 is unaffected: a GeoPackage is SQLite plus specified metadata tables and is verifiable with `sqlite3` alone. **Treat every Phase 2-6 task marked done as "written, not run" unless its note says otherwise.**
+
 **Context:** For a free plugin competing with commercial software, demonstrable agreement with published worked examples is the entire credibility argument. The validation document must be generated from the test suite so it can never drift from the code.
 **Inputs:** All test files from tasks 1.2–1.5.
 **Work:** Add a pytest plugin or conftest hook that records, for every test decorated with a new `@validation_case(source=..., expected=..., computed=..., tolerance=...)` marker, the method name, the citation, the expected value, the computed value, and the deviation. Add a `scripts/build_validation_doc.py` that runs the suite and renders `docs/validation.md` as a table grouped by method. Retrofit the existing tests from tasks 1.2–1.5 to use the marker. Add a CI step that regenerates the document and fails if it differs from the committed copy.

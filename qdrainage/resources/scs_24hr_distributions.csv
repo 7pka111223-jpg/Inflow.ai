@@ -1,10 +1,16 @@
 # SCS/NRCS 24-hour dimensionless rainfall distributions: Type I, IA, II, III.
 #
-# Source: USDA Soil Conservation Service (now NRCS), Technical Release 55,
-# "Urban Hydrology for Small Watersheds" (2nd ed., 1986), Appendix B, and the
-# National Engineering Handbook, Part 630, Chapter 4, "Storm Rainfall Depth
-# and Distribution". These four dimensionless mass curves are a public-domain
-# US-government data product and are reproduced here for that reason.
+# *** UNVERIFIED ORDINATES -- NOT A TRANSCRIPTION OF THE SOURCE TABLE. ***
+# These curves are a reconstruction, not a copy. See the PROVENANCE NOTE
+# below before using them for anything that matters. They are shipped as a
+# usable default and a working placeholder, not as an authoritative dataset.
+#
+# Intended source: USDA Soil Conservation Service (now NRCS), Technical
+# Release 55, "Urban Hydrology for Small Watersheds" (2nd ed., 1986),
+# Appendix B, and the National Engineering Handbook, Part 630, Chapter 4,
+# "Storm Rainfall Depth and Distribution". The published curves are a
+# public-domain US-government data product, so transcribing them verbatim
+# into this file is permitted -- that transcription has not yet been done.
 #
 # Columns are cumulative fraction of the 24-hour storm depth (P_t / P_24,
 # dimensionless, 0-1) at each time in hours from storm start. Time is at

@@ -155,7 +155,7 @@ GPKG_APPLICATION_ID = 0x47504B47
 GPKG_USER_VERSION = 10300
 """SQLite ``user_version`` encoding GeoPackage version 1.3.0 as ``MMmmPP``."""
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 """The ``meta.schema_version`` this build writes and expects to open.
 
 Version 2 (task 4.3) adds ``catchments.tc_by_method_json`` -- every Tc
@@ -164,6 +164,12 @@ shows -- via the ``1 -> 2`` entry in :data:`MIGRATIONS`. A file written by
 schema 1 opens and migrates automatically through
 :meth:`ModelGeoPackage.open`; nothing about a schema-1 file's other columns
 changes.
+
+Version 3 (task 4.5) adds ``catchments.cn_note`` and
+``catchments.runoff_coefficient_note`` -- the derivation note recorded
+alongside an area-weighted (or manually typed) CN/C assignment, via the
+``2 -> 3`` entry in :data:`MIGRATIONS`. See
+:mod:`qdrainage.gui.lookup`.
 """
 
 _GEOMETRY_MAGIC = b"GP"
@@ -554,7 +560,9 @@ def _schema_sql(srs_id: int) -> str:
         tc_method TEXT,
         tc_by_method_json TEXT,
         cn REAL,
+        cn_note TEXT,
         runoff_coefficient REAL,
+        runoff_coefficient_note TEXT,
         outlet_x REAL,
         outlet_y REAL,
         params_stale INTEGER NOT NULL DEFAULT 0
@@ -762,8 +770,22 @@ def _migrate_1_to_2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
+    """Schema 2 -> 3 (task 4.5): add ``catchments.cn_note`` and
+    ``catchments.runoff_coefficient_note``.
+
+    Both are nullable free-text columns with no default, so every existing
+    row reads back both notes as ``None`` -- an existing CN/C value that
+    predates this migration simply has no recorded derivation, which is the
+    honest state (its provenance genuinely was not tracked before this).
+    """
+    conn.execute("ALTER TABLE catchments ADD COLUMN cn_note TEXT")
+    conn.execute("ALTER TABLE catchments ADD COLUMN runoff_coefficient_note TEXT")
+
+
 MIGRATIONS: Dict[int, MigrationFunc] = {
     1: _migrate_1_to_2,
+    2: _migrate_2_to_3,
 }
 """Registry of ``from_version -> migration function``.
 
@@ -1075,9 +1097,10 @@ class ModelGeoPackage:
             INSERT INTO catchments (
                 id, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
                 mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
-                tc_minutes, tc_method, tc_by_method_json, cn, runoff_coefficient,
+                tc_minutes, tc_method, tc_by_method_json, cn, cn_note,
+                runoff_coefficient, runoff_coefficient_note,
                 outlet_x, outlet_y, params_stale
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, geom=excluded.geom, area_m2=excluded.area_m2,
                 perimeter_m=excluded.perimeter_m, centroid_x=excluded.centroid_x,
@@ -1087,7 +1110,9 @@ class ModelGeoPackage:
                 path_slope_1085=excluded.path_slope_1085,
                 tc_minutes=excluded.tc_minutes, tc_method=excluded.tc_method,
                 tc_by_method_json=excluded.tc_by_method_json,
-                cn=excluded.cn, runoff_coefficient=excluded.runoff_coefficient,
+                cn=excluded.cn, cn_note=excluded.cn_note,
+                runoff_coefficient=excluded.runoff_coefficient,
+                runoff_coefficient_note=excluded.runoff_coefficient_note,
                 outlet_x=excluded.outlet_x, outlet_y=excluded.outlet_y,
                 params_stale=excluded.params_stale
             """,
@@ -1109,12 +1134,62 @@ class ModelGeoPackage:
                 if catchment.tc_by_method is not None
                 else None,
                 catchment.cn,
+                catchment.cn_note,
                 catchment.runoff_coefficient,
+                catchment.runoff_coefficient_note,
                 outlet.x if outlet is not None else None,
                 outlet.y if outlet is not None else None,
                 _bool_to_int(catchment.params_stale),
             ),
         )
+        self._conn.commit()
+
+    def write_cn_assignment(self, catchment_id: str, cn: Optional[float], note: Optional[str]) -> None:
+        """Write an area-weighted (or manually entered) curve number and its
+        derivation note, without touching any other column.
+
+        The counterpart write for the Rational-method side is
+        :meth:`write_c_assignment`. Both are the narrow writes
+        :mod:`qdrainage.gui.lookup`'s dock action uses -- as distinct from
+        :meth:`write_catchment`'s full upsert, which also (re)writes the
+        polygon and can create a new row.
+
+        Args:
+            catchment_id: Id of an existing catchment row.
+            cn: The curve number to store, or ``None`` to clear it.
+            note: Untranslated derivation note (source layer, weighting,
+                covered fraction) or ``None`` to clear it. Set together with
+                ``cn`` so a value is never left paired with a stale note.
+
+        Raises:
+            KeyError: If no catchment has this id.
+        """
+        cursor = self._conn.execute(
+            "UPDATE catchments SET cn = ?, cn_note = ? WHERE id = ?",
+            (cn, note, catchment_id),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(catchment_id)
+        self._conn.commit()
+
+    def write_c_assignment(
+        self, catchment_id: str, runoff_coefficient: Optional[float], note: Optional[str]
+    ) -> None:
+        """Write an area-weighted (or manually entered) runoff coefficient
+        and its derivation note, without touching any other column.
+
+        See :meth:`write_cn_assignment` for the CN-side counterpart and the
+        rest of this docstring's notes -- identical shape, other table.
+
+        Raises:
+            KeyError: If no catchment has this id.
+        """
+        cursor = self._conn.execute(
+            "UPDATE catchments SET runoff_coefficient = ?, runoff_coefficient_note = ? WHERE id = ?",
+            (runoff_coefficient, note, catchment_id),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(catchment_id)
         self._conn.commit()
 
     def write_catchment_parameters(
@@ -1217,7 +1292,8 @@ class ModelGeoPackage:
             """
             SELECT id, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
                    mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
-                   tc_minutes, tc_method, tc_by_method_json, cn, runoff_coefficient,
+                   tc_minutes, tc_method, tc_by_method_json, cn, cn_note,
+                   runoff_coefficient, runoff_coefficient_note,
                    outlet_x, outlet_y, params_stale
             FROM catchments WHERE id = ?
             """,
@@ -1229,7 +1305,8 @@ class ModelGeoPackage:
         (
             id_, name, geom, area_m2, perimeter_m, centroid_x, centroid_y,
             mean_elev, mean_slope, longest_flow_path_m, path_slope_1085,
-            tc_minutes, tc_method, tc_by_method_json, cn, runoff_coefficient,
+            tc_minutes, tc_method, tc_by_method_json, cn, cn_note,
+            runoff_coefficient, runoff_coefficient_note,
             outlet_x, outlet_y, params_stale,
         ) = row
 
@@ -1255,7 +1332,9 @@ class ModelGeoPackage:
             path_slope=path_slope_1085,
             outlet=outlet,
             cn=cn,
+            cn_note=cn_note,
             runoff_coefficient=runoff_coefficient,
+            runoff_coefficient_note=runoff_coefficient_note,
             tc_minutes=tc_minutes,
             tc_method=TcMethod(tc_method) if tc_method is not None else None,
             tc_by_method=json.loads(tc_by_method_json) if tc_by_method_json is not None else None,

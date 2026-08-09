@@ -405,11 +405,13 @@ def _make_catchment(catchment_id="C-01", **overrides):
     return Catchment(**kwargs)
 
 
-def test_current_schema_version_is_2():
+def test_current_schema_version_is_3():
     # Pinned explicitly: task 4.3 adds tc_by_method_json via a 1 -> 2
-    # migration, so a regression that forgets to bump this constant (while
-    # still changing the DDL) would silently ship an inconsistent schema.
-    assert CURRENT_SCHEMA_VERSION == 2
+    # migration and task 4.5 adds cn_note/runoff_coefficient_note via a
+    # 2 -> 3 migration, so a regression that forgets to bump this constant
+    # (while still changing the DDL) would silently ship an inconsistent
+    # schema.
+    assert CURRENT_SCHEMA_VERSION == 3
 
 
 def test_fresh_model_has_tc_by_method_json_column(model):
@@ -419,11 +421,13 @@ def test_fresh_model_has_tc_by_method_json_column(model):
     assert "tc_by_method_json" in columns
 
 
-def test_schema_1_database_migrates_to_2_and_gains_the_column(gpkg_path):
+def test_schema_1_database_migrates_to_current_and_gains_the_columns(gpkg_path):
     # Build a schema-1-shaped catchments table by hand (no
-    # tc_by_method_json, no geometry-edit trigger, matching what
-    # ModelGeoPackage.create wrote before task 4.3), then open it and
-    # confirm apply_migrations brings it up to the current schema.
+    # tc_by_method_json, no cn_note/runoff_coefficient_note, no
+    # geometry-edit trigger, matching what ModelGeoPackage.create wrote
+    # before task 4.3), then open it and confirm apply_migrations chains
+    # both registered migrations (1 -> 2, task 4.3; 2 -> 3, task 4.5) and
+    # brings it all the way up to the current schema.
     conn = sqlite3.connect(gpkg_path)
     conn.execute("PRAGMA application_id = {0}".format(0x47504B47))
     conn.execute("PRAGMA user_version = 10300")
@@ -459,12 +463,14 @@ def test_schema_1_database_migrates_to_2_and_gains_the_column(gpkg_path):
     conn = sqlite3.connect(gpkg_path)
     version = apply_migrations(conn, CURRENT_SCHEMA_VERSION, migrations=MIGRATIONS)
     conn.commit()
-    assert version == 2
+    assert version == CURRENT_SCHEMA_VERSION
 
     columns = {row[1] for row in conn.execute("PRAGMA table_info(catchments)")}
     assert "tc_by_method_json" in columns
+    assert "cn_note" in columns
+    assert "runoff_coefficient_note" in columns
     schema_version = conn.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()[0]
-    assert schema_version == 2
+    assert schema_version == CURRENT_SCHEMA_VERSION
     conn.close()
 
 

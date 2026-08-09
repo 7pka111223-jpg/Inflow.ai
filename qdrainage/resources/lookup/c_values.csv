@@ -1,0 +1,35 @@
+# Rational-method runoff coefficients (C) -- an INDICATIVE starter set, not
+# an authoritative table.
+#
+# *** THESE VALUES ARE INDICATIVE MIDPOINTS OF WIDELY-AGREED RANGES, NOT A
+# TRANSCRIPTION OF ANY SINGLE PUBLISHED SOURCE. *** Unlike the TR-55 curve
+# numbers in cn_tr55.csv (a US-government public-domain table that can be
+# transcribed verbatim), the runoff-coefficient tables engineers actually
+# use day to day -- ASCE Manual of Practice 37, Chow's "Applied Hydrology",
+# the ASCE/WEF "Design and Construction of Urban Stormwater Management
+# Systems", CIRIA C753 (The SuDS Manual, UK), and every state/local DOT
+# drainage manual -- are copyrighted works. None of those has been consulted
+# or transcribed to build this file; reproducing a real handbook's table
+# verbatim in a GPLv3 repository would be a real licensing problem, so this
+# one deliberately is not that. These few rows exist only to give a new
+# QDrainage project something to click on before replacing it.
+#
+# ACTION REQUIRED: replace these rows with values from your local drainage
+# standard before relying on the C values this file produces for anything
+# that will be submitted to a regulator or reviewed by a client. In the UK,
+# CIRIA C753 (The SuDS Manual) is the reference most QDrainage users should
+# turn to; other jurisdictions have their own. See docs/lookup-tables.md.
+#
+# This file is an editable starting point: qdrainage.gui.lookup.load_c_table
+# tolerates any row shape (added, removed or relabelled land uses) and
+# requires no code change to pick up your edits.
+#
+# Columns: land_use, runoff_coefficient (dimensionless, 0-1).
+land_use,runoff_coefficient
+Roofs,0.90
+Asphalt pavement,0.85
+Concrete pavement,0.85
+Gravel surface,0.35
+"Grass, flat slope (0-2%)",0.10
+"Grass, moderate slope (2-7%)",0.15
+"Grass, steep slope (>7%)",0.20

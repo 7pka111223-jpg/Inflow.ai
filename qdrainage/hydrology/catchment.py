@@ -108,6 +108,23 @@ class Catchment:
     runoff_coefficient: Optional[float] = None
     """Rational-method runoff coefficient C, dimensionless, 0-1."""
 
+    cn_note: Optional[str] = None
+    """How :attr:`cn` was derived, untranslated free text.
+
+    Set by :mod:`qdrainage.gui.lookup`'s area-weighted assignment (naming the
+    source landuse/soil-group layer, the covered fraction and the lookup
+    table used) or by the GUI when the user types a value in directly
+    (recorded as a manual entry, not a lookup). ``None`` when :attr:`cn` has
+    never been assigned by either path. Purely descriptive -- never read by
+    any calculation.
+    """
+
+    runoff_coefficient_note: Optional[str] = None
+    """How :attr:`runoff_coefficient` was derived, untranslated free text.
+
+    Same convention as :attr:`cn_note`, for the Rational-method C value.
+    """
+
     tc_minutes: Optional[float] = None
     """Time of concentration, minutes, as last computed or overridden.
 

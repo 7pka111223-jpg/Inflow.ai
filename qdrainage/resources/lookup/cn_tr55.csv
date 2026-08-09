@@ -1,0 +1,116 @@
+# NRCS/SCS TR-55 runoff curve numbers (CN), by land use and hydrologic
+# soil group (HSG A/B/C/D).
+#
+# TRANSCRIBED, not reconstructed. Every data row below reproduces a printed
+# row of a single published table, digit for digit:
+#
+#   USDA Soil Conservation Service (now NRCS), Technical Release 55,
+#   "Urban Hydrology for Small Watersheds", 2nd edition, June 1986,
+#   Chapter 2, Table 2-2a, "Runoff curve numbers for urban areas"
+#   (210-VI-TR-55, Second Ed., June 1986).
+#
+# This is a US-government public-domain data product (17 U.S.C. SS105), so
+# transcription is permitted without a licensing concern. Values were cross-
+# checked against independently published reproductions of the same table
+# (state DOT and municipal drainage-manual appendices that cite TR-55 as
+# their source) rather than the primary NRCS PDF directly, since outbound
+# fetches of PDF hosts are not available in every build environment; every
+# row checked was identical across sources, which is expected for a fixed
+# published table.
+#
+# SCOPE -- read before assuming this file is the whole of TR-55's curve
+# numbers: TR-55 also publishes Table 2-2b (cultivated agricultural lands),
+# Table 2-2c (other agricultural lands) and Table 2-2d (arid and semiarid
+# rangelands). None of those three is included here -- this build could not
+# verify their digits with the same confidence, and a short honest table
+# beats a longer one with invented rows. Table 2-2a (urban land uses) alone
+# is the table an urban/SuDS drainage plugin needs for the great majority
+# of catchments; add 2-2b/c/d only once transcribed from the primary source,
+# never reconstructed from memory.
+#
+# This file is an editable starting point, not a locked authority: add,
+# remove or relabel rows for your own project's land-use classification --
+# qdrainage.gui.lookup.load_cn_table tolerates any row shape (extra
+# land_use rows, HSG-only subsets) and requires no code change. If you add
+# a row, verify it against TR-55 (or your local equivalent) yourself before
+# relying on it for a design that will be submitted to a regulator; this
+# software does not verify your edits for you.
+#
+# Columns: land_use, hydrologic_soil_group (A/B/C/D), curve_number.
+land_use,hydrologic_soil_group,curve_number
+"Open space (lawns, parks, golf courses, cemeteries) -- poor condition (grass cover < 50%)",A,68
+"Open space (lawns, parks, golf courses, cemeteries) -- poor condition (grass cover < 50%)",B,79
+"Open space (lawns, parks, golf courses, cemeteries) -- poor condition (grass cover < 50%)",C,86
+"Open space (lawns, parks, golf courses, cemeteries) -- poor condition (grass cover < 50%)",D,89
+"Open space (lawns, parks, golf courses, cemeteries) -- fair condition (grass cover 50-75%)",A,49
+"Open space (lawns, parks, golf courses, cemeteries) -- fair condition (grass cover 50-75%)",B,69
+"Open space (lawns, parks, golf courses, cemeteries) -- fair condition (grass cover 50-75%)",C,79
+"Open space (lawns, parks, golf courses, cemeteries) -- fair condition (grass cover 50-75%)",D,84
+"Open space (lawns, parks, golf courses, cemeteries) -- good condition (grass cover > 75%)",A,39
+"Open space (lawns, parks, golf courses, cemeteries) -- good condition (grass cover > 75%)",B,61
+"Open space (lawns, parks, golf courses, cemeteries) -- good condition (grass cover > 75%)",C,74
+"Open space (lawns, parks, golf courses, cemeteries) -- good condition (grass cover > 75%)",D,80
+"Impervious areas: paved parking lots, roofs, driveways (excl. right-of-way)",A,98
+"Impervious areas: paved parking lots, roofs, driveways (excl. right-of-way)",B,98
+"Impervious areas: paved parking lots, roofs, driveways (excl. right-of-way)",C,98
+"Impervious areas: paved parking lots, roofs, driveways (excl. right-of-way)",D,98
+"Streets and roads: paved, curbs and storm sewers (excl. right-of-way)",A,98
+"Streets and roads: paved, curbs and storm sewers (excl. right-of-way)",B,98
+"Streets and roads: paved, curbs and storm sewers (excl. right-of-way)",C,98
+"Streets and roads: paved, curbs and storm sewers (excl. right-of-way)",D,98
+"Streets and roads: paved, open ditches (incl. right-of-way)",A,83
+"Streets and roads: paved, open ditches (incl. right-of-way)",B,89
+"Streets and roads: paved, open ditches (incl. right-of-way)",C,92
+"Streets and roads: paved, open ditches (incl. right-of-way)",D,93
+"Streets and roads: gravel (incl. right-of-way)",A,76
+"Streets and roads: gravel (incl. right-of-way)",B,85
+"Streets and roads: gravel (incl. right-of-way)",C,89
+"Streets and roads: gravel (incl. right-of-way)",D,91
+"Streets and roads: dirt (incl. right-of-way)",A,72
+"Streets and roads: dirt (incl. right-of-way)",B,82
+"Streets and roads: dirt (incl. right-of-way)",C,87
+"Streets and roads: dirt (incl. right-of-way)",D,89
+"Western desert urban areas: natural desert landscaping (pervious areas only)",A,63
+"Western desert urban areas: natural desert landscaping (pervious areas only)",B,77
+"Western desert urban areas: natural desert landscaping (pervious areas only)",C,85
+"Western desert urban areas: natural desert landscaping (pervious areas only)",D,88
+"Western desert urban areas: artificial desert landscaping (impervious weed barrier, desert shrub with 1-2 in sand/gravel mulch, basin borders)",A,96
+"Western desert urban areas: artificial desert landscaping (impervious weed barrier, desert shrub with 1-2 in sand/gravel mulch, basin borders)",B,96
+"Western desert urban areas: artificial desert landscaping (impervious weed barrier, desert shrub with 1-2 in sand/gravel mulch, basin borders)",C,96
+"Western desert urban areas: artificial desert landscaping (impervious weed barrier, desert shrub with 1-2 in sand/gravel mulch, basin borders)",D,96
+"Urban districts: commercial and business (85% impervious)",A,89
+"Urban districts: commercial and business (85% impervious)",B,92
+"Urban districts: commercial and business (85% impervious)",C,94
+"Urban districts: commercial and business (85% impervious)",D,95
+"Urban districts: industrial (72% impervious)",A,81
+"Urban districts: industrial (72% impervious)",B,88
+"Urban districts: industrial (72% impervious)",C,91
+"Urban districts: industrial (72% impervious)",D,93
+"Residential districts by average lot size: 1/8 acre or less, town houses (65% impervious)",A,77
+"Residential districts by average lot size: 1/8 acre or less, town houses (65% impervious)",B,85
+"Residential districts by average lot size: 1/8 acre or less, town houses (65% impervious)",C,90
+"Residential districts by average lot size: 1/8 acre or less, town houses (65% impervious)",D,92
+"Residential districts by average lot size: 1/4 acre (38% impervious)",A,61
+"Residential districts by average lot size: 1/4 acre (38% impervious)",B,75
+"Residential districts by average lot size: 1/4 acre (38% impervious)",C,83
+"Residential districts by average lot size: 1/4 acre (38% impervious)",D,87
+"Residential districts by average lot size: 1/3 acre (30% impervious)",A,57
+"Residential districts by average lot size: 1/3 acre (30% impervious)",B,72
+"Residential districts by average lot size: 1/3 acre (30% impervious)",C,81
+"Residential districts by average lot size: 1/3 acre (30% impervious)",D,86
+"Residential districts by average lot size: 1/2 acre (25% impervious)",A,54
+"Residential districts by average lot size: 1/2 acre (25% impervious)",B,70
+"Residential districts by average lot size: 1/2 acre (25% impervious)",C,80
+"Residential districts by average lot size: 1/2 acre (25% impervious)",D,85
+"Residential districts by average lot size: 1 acre (20% impervious)",A,51
+"Residential districts by average lot size: 1 acre (20% impervious)",B,68
+"Residential districts by average lot size: 1 acre (20% impervious)",C,79
+"Residential districts by average lot size: 1 acre (20% impervious)",D,84
+"Residential districts by average lot size: 2 acres (12% impervious)",A,46
+"Residential districts by average lot size: 2 acres (12% impervious)",B,65
+"Residential districts by average lot size: 2 acres (12% impervious)",C,77
+"Residential districts by average lot size: 2 acres (12% impervious)",D,82
+"Newly graded areas (pervious areas only, no vegetation)",A,77
+"Newly graded areas (pervious areas only, no vegetation)",B,86
+"Newly graded areas (pervious areas only, no vegetation)",C,91
+"Newly graded areas (pervious areas only, no vegetation)",D,94

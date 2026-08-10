@@ -17,6 +17,7 @@ from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
 from .catchment_params import DeriveCatchmentParametersAlgorithm
+from .csv_export import ExportRunAsCSVAlgorithm
 from .depression_mask import DepressionMaskAlgorithm
 from .fill_depressions import FillDepressionsAlgorithm
 from .flow_accumulation import D8FlowAccumulationAlgorithm
@@ -71,7 +72,8 @@ class QDrainageProvider(QgsProcessingProvider):
         raster those algorithms produce. Task 4.3 appends
         :class:`DeriveCatchmentParametersAlgorithm`. Task 5.1 appends
         :class:`ImportIDFCurveAlgorithm`. Task 5.2 appends
-        :class:`RunAnalysisAlgorithm`. Later tasks append their algorithms
+        :class:`RunAnalysisAlgorithm`. Task 5.5 appends
+        :class:`ExportRunAsCSVAlgorithm`. Later tasks append their algorithms
         here without changing anything above this method.
         """
         algorithms: List[QgsProcessingAlgorithm] = [
@@ -84,6 +86,7 @@ class QDrainageProvider(QgsProcessingProvider):
             DeriveCatchmentParametersAlgorithm(),
             ImportIDFCurveAlgorithm(),
             RunAnalysisAlgorithm(),
+            ExportRunAsCSVAlgorithm(),
         ]
         for algorithm in algorithms:
             self.addAlgorithm(algorithm)

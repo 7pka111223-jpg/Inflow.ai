@@ -13,4 +13,15 @@ icon=resources/icons/qdrainage.png
 experimental=True
 hasProcessingProvider=yes
 tags=hydrology,drainage,SuDS,catchment,rainfall,runoff
+dependencies=matplotlib
 changelog=
+
+## Dependencies
+
+matplotlib is optional. The plugin degrades gracefully to a table view if
+matplotlib is not installed. To enable plotting, install matplotlib:
+
+    pip install matplotlib
+
+or via your package manager (apt, brew, etc.). QGIS for Windows bundles
+matplotlib; other installations may require an explicit install.

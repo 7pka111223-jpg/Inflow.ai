@@ -22,6 +22,7 @@ from .fill_depressions import FillDepressionsAlgorithm
 from .flow_accumulation import D8FlowAccumulationAlgorithm
 from .flow_arrows import FlowArrowsAlgorithm
 from .flow_direction import D8FlowDirectionAlgorithm
+from .idf_import import ImportIDFCurveAlgorithm
 from .rational_peak import RationalPeakFlowAlgorithm
 
 __all__ = ["QDrainageProvider"]
@@ -67,7 +68,8 @@ class QDrainageProvider(QgsProcessingProvider):
         the four terrain algorithms. Task 3.3 appends
         :class:`FlowArrowsAlgorithm`, which consumes the D8 direction
         raster those algorithms produce. Task 4.3 appends
-        :class:`DeriveCatchmentParametersAlgorithm`. Later tasks (5.2)
+        :class:`DeriveCatchmentParametersAlgorithm`. Task 5.1 appends
+        :class:`ImportIDFCurveAlgorithm`. Later tasks (5.2)
         append their algorithms here without changing anything above this
         method.
         """
@@ -79,6 +81,7 @@ class QDrainageProvider(QgsProcessingProvider):
             DepressionMaskAlgorithm(),
             FlowArrowsAlgorithm(),
             DeriveCatchmentParametersAlgorithm(),
+            ImportIDFCurveAlgorithm(),
         ]
         for algorithm in algorithms:
             self.addAlgorithm(algorithm)

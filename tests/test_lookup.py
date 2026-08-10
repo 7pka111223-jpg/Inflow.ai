@@ -441,6 +441,11 @@ def test_schema_2_file_migrates_to_schema_3_and_gains_note_columns(gpkg_path):
     conn = sqlite3.connect(gpkg_path)
     conn.execute("ALTER TABLE catchments DROP COLUMN cn_note")
     conn.execute("ALTER TABLE catchments DROP COLUMN runoff_coefficient_note")
+    # design_events (task 5.1's 3 -> 4 migration) does not exist yet either
+    # at schema 2 -- drop it and its gpkg_contents registration so the real
+    # 3 -> 4 migration has something to do when this file is re-opened.
+    conn.execute("DROP TABLE design_events")
+    conn.execute("DELETE FROM gpkg_contents WHERE table_name = 'design_events'")
     conn.execute("UPDATE meta SET schema_version = 2 WHERE id = 1")
     conn.commit()
     columns_before = {row[1] for row in conn.execute("PRAGMA table_info(catchments)")}

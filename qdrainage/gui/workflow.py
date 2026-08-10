@@ -119,10 +119,12 @@ class ModelState:
     """
 
     rainfall_assigned: bool = False
-    """An IDF curve and storm profile have been selected.
+    """A design event (return-period set, duration, climate uplift) has
+    been saved.
 
-    Placeholder for task 5.1 (rainfall panel); the dock always passes
-    ``False`` until that task lands.
+    Set by the dock (task 5.1, :mod:`qdrainage.gui.rainfall_panel`) from
+    whether the model's ``design_events`` table has at least one row --
+    see :meth:`qdrainage.gui.dock.QDrainageDock._current_model_state`.
     """
 
     has_run: bool = False

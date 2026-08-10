@@ -4,17 +4,31 @@ Renders the fixed seven-step workflow (register DEM -> derive terrain ->
 define catchments -> assign parameters -> assign rainfall -> run ->
 results, see :mod:`qdrainage.gui.workflow`) and hosts manual catchment
 drawing (task 4.1), pour-point delineation and the terrain-comparison
-overlay (task 4.2), catchment parameter derivation (task 4.3), and the
+overlay (task 4.2), catchment parameter derivation (task 4.3), the
 always-visible assumptions strip (task 4.4,
-:mod:`qdrainage.gui.assumptions_strip`). The remaining steps are still
-clearly-marked placeholders -- the rainfall panel (task 5.1) and the
-results tabs (task 5.4) are out of this task's scope and are left as
-disabled, labelled sections rather than stubbed-out behaviour. The
-results-to-layer join (also task 4.4,
+:mod:`qdrainage.gui.assumptions_strip`), and the rainfall panel (task 5.1,
+:mod:`qdrainage.gui.rainfall_panel`) -- IDF import/fitting, storm profile
+selection and design-event definition. The remaining step is still a
+clearly-marked placeholder -- the results tabs (task 5.4) are out of this
+task's scope and are left as a disabled, labelled section rather than
+stubbed-out behaviour. The results-to-layer join (task 4.4,
 :mod:`qdrainage.gui.results_join`/:mod:`qdrainage.gui.results_layer`) is
 not wired into this dock yet either, since it consumes a
 :class:`~qdrainage.hydrology.results.RunResult` that only task 5.2's run
 mechanism produces.
+
+Rainfall panel
+---------------
+:class:`~qdrainage.gui.rainfall_panel.RainfallPanelWidget` is a
+self-contained group box, built once in :meth:`_build_ui` and given
+:meth:`_refresh_all` as its ``on_changed`` callback so a saved design event
+immediately re-evaluates the workflow's "5. Assign rainfall" status.
+:meth:`_current_model_state` computes
+:attr:`~qdrainage.gui.workflow.ModelState.rainfall_assigned` directly from
+:meth:`~qdrainage.model.gpkg.ModelGeoPackage.list_design_event_ids` (true
+once at least one design event has been saved) rather than tracking a
+separate flag -- the same pattern :attr:`~qdrainage.gui.workflow.ModelState.has_catchments`
+already uses for :meth:`~qdrainage.model.gpkg.ModelGeoPackage.list_catchment_ids`.
 
 Catchment parameter derivation
 -------------------------------
@@ -189,6 +203,7 @@ from .lookup import (
     load_cn_table,
     manual_entry_note,
 )
+from .rainfall_panel import RainfallPanelWidget
 from .tools.draw_catchment import DrawCatchmentTool
 from .tools.pour_point import PourPointTool
 from .workflow import BlockedReason, ModelState, WorkflowStep, compute_step_statuses
@@ -245,6 +260,10 @@ class QDrainageDock(QDockWidget):
         # see qdrainage.gui.assumptions_strip's module docstring for the
         # set_scenario()/set_run_result() wiring a future task performs.
         self._assumptions_strip: Optional[AssumptionsStripWidget] = None
+
+        # Rainfall panel (task 5.1): IDF import/fit, storm profile
+        # selection, design-event definition. Built once in _build_ui.
+        self._rainfall_panel: Optional[RainfallPanelWidget] = None
 
         # Literal, self.tr()-wrapped display strings -- see the module
         # docstring on why qdrainage.gui.workflow itself never picks
@@ -304,7 +323,7 @@ class QDrainageDock(QDockWidget):
         layout.addWidget(self._build_pour_point_group())
         layout.addWidget(self._build_parameters_group())
         layout.addWidget(self._build_lookup_group())
-        layout.addWidget(self._build_placeholder_group(WorkflowStep.ASSIGN_RAINFALL))
+        layout.addWidget(self._build_rainfall_group())
         layout.addWidget(self._build_placeholder_group(WorkflowStep.RUN))
         layout.addWidget(self._build_placeholder_group(WorkflowStep.RESULTS))
         layout.addStretch(1)
@@ -724,6 +743,13 @@ class QDrainageDock(QDockWidget):
 
         return group
 
+    def _build_rainfall_group(self) -> RainfallPanelWidget:
+        """Build the rainfall panel (task 5.1). See the module docstring's
+        "Rainfall panel" section for the ``on_changed`` wiring."""
+        self._rainfall_panel = RainfallPanelWidget(self, on_changed=self._refresh_all)
+        self._rainfall_panel.set_message_bar(self.iface.messageBar())
+        return self._rainfall_panel
+
     def _build_placeholder_group(self, step: WorkflowStep) -> QGroupBox:
         group = QGroupBox(self._step_names[step], self)
         layout = QVBoxLayout(group)
@@ -746,6 +772,7 @@ class QDrainageDock(QDockWidget):
     def _current_model_state(self) -> ModelState:
         dem_registered = False
         has_catchments = False
+        rainfall_assigned = False
         if self._model is not None:
             try:
                 dem_registered = self._model.read_meta().get("dem_path") is not None
@@ -755,6 +782,14 @@ class QDrainageDock(QDockWidget):
                 has_catchments = len(self._model.list_catchment_ids()) > 0
             except Exception:  # noqa: BLE001 - defensive, never crash the dock
                 has_catchments = False
+            try:
+                # Rainfall is considered assigned once at least one design
+                # event (return-period set + duration + climate uplift) has
+                # been saved -- see the module docstring's "Rainfall panel"
+                # section and qdrainage.gui.rainfall_panel.
+                rainfall_assigned = len(self._model.list_design_event_ids()) > 0
+            except Exception:  # noqa: BLE001 - defensive, never crash the dock
+                rainfall_assigned = False
         return ModelState(
             dem_registered=dem_registered,
             terrain_derived=False,  # not tracked in v1; see ModelState docstring
@@ -765,7 +800,7 @@ class QDrainageDock(QDockWidget):
             # parameters task 4.3 derives -- so this stays False here even
             # though terrain/Tc derivation itself is now implemented.
             parameters_assigned=False,
-            rainfall_assigned=False,  # placeholder: task 5.1
+            rainfall_assigned=rainfall_assigned,
             has_run=False,  # placeholder: task 5.2
         )
 
@@ -803,6 +838,8 @@ class QDrainageDock(QDockWidget):
         self._refresh_lookup_layers_combo()
         self._refresh_manual_catchment_combo()
         self._refresh_lookup_status()
+        if self._rainfall_panel is not None:
+            self._rainfall_panel.set_model(self._model)
 
     def _refresh_model_label(self) -> None:
         if self._model_path is None:

@@ -20,8 +20,18 @@ Application tables
 * ``connections`` (line) -- ``from_type``/``from_id`` to ``to_type``/``to_id``,
   a polymorphic edge between a catchment and a stormwater control.
 * ``sw_controls`` (point) -- ``control_type`` plus a depth-area table as JSON.
-* ``idf_curves``, ``storm_profiles`` -- generic JSON-payload rainfall tables;
-  task 5.1 owns their detailed shape.
+* ``idf_curves``, ``storm_profiles`` -- generic JSON-payload rainfall tables
+  (``id``, ``name``, ``kind``, ``source``/``timestep_min``, ``data_json``);
+  task 5.1 owns their detailed shape, which lives in
+  :mod:`qdrainage.model.rainfall_store` rather than in this module's DDL --
+  ``data_json`` stays an opaque payload here on purpose, so a new IDF or
+  storm-profile representation never needs another schema migration.
+* ``design_events`` (schema 4, task 5.1) -- one row per design-event
+  definition: a return-period set, a duration and a **climate uplift
+  multiplier**, referencing an ``idf_curves`` row by id. The uplift lives
+  only here, never inside ``idf_curves.data_json`` -- see
+  :mod:`qdrainage.hydrology.scenario`'s module docstring on why climate
+  uplift is a first-class field and is never baked into a rainfall value.
 * ``scenarios`` -- one row per
   :class:`~qdrainage.hydrology.scenario.Scenario`, its ``to_dict()`` fields as
   columns plus a stored ``fingerprint``.
@@ -155,7 +165,7 @@ GPKG_APPLICATION_ID = 0x47504B47
 GPKG_USER_VERSION = 10300
 """SQLite ``user_version`` encoding GeoPackage version 1.3.0 as ``MMmmPP``."""
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 """The ``meta.schema_version`` this build writes and expects to open.
 
 Version 2 (task 4.3) adds ``catchments.tc_by_method_json`` -- every Tc
@@ -170,6 +180,14 @@ Version 3 (task 4.5) adds ``catchments.cn_note`` and
 alongside an area-weighted (or manually typed) CN/C assignment, via the
 ``2 -> 3`` entry in :data:`MIGRATIONS`. See
 :mod:`qdrainage.gui.lookup`.
+
+Version 4 (task 5.1) adds the whole ``design_events`` table -- a return-period
+set, a duration and a climate uplift multiplier per design event, kept
+strictly separate from any ``idf_curves`` row -- via the ``3 -> 4`` entry in
+:data:`MIGRATIONS`. ``idf_curves`` and ``storm_profiles`` themselves keep
+their schema-1 DDL unchanged: their detailed payload shape is owned by
+:mod:`qdrainage.model.rainfall_store`, which reads and writes it through the
+existing generic ``data_json`` column rather than needing new columns.
 """
 
 _GEOMETRY_MAGIC = b"GP"
@@ -185,6 +203,7 @@ ATTRIBUTE_TABLES = (
     "meta",
     "idf_curves",
     "storm_profiles",
+    "design_events",
     "scenarios",
     "runs",
     "hydrographs",
@@ -632,6 +651,22 @@ def _schema_sql(srs_id: int) -> str:
     );
 
     -- ------------------------------------------------------------------
+    -- design_events: return-period set + duration + climate uplift,
+    -- referencing an idf_curves row. The uplift lives only here -- never
+    -- in idf_curves.data_json -- see this module's docstring.
+    -- ------------------------------------------------------------------
+    CREATE TABLE design_events (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        idf_id TEXT NOT NULL,
+        return_periods_json TEXT NOT NULL,
+        duration_min REAL NOT NULL,
+        climate_uplift REAL NOT NULL DEFAULT 1.0,
+        created_at_utc TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY (idf_id) REFERENCES idf_curves(id)
+    );
+
+    -- ------------------------------------------------------------------
     -- scenarios: Scenario.to_dict() fields as columns, plus fingerprint
     -- ------------------------------------------------------------------
     CREATE TABLE scenarios (
@@ -722,6 +757,8 @@ def _schema_sql(srs_id: int) -> str:
     INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
     VALUES ('storm_profiles', 'attributes', 'storm_profiles', '{now}');
     INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+    VALUES ('design_events', 'attributes', 'design_events', '{now}');
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
     VALUES ('scenarios', 'attributes', 'scenarios', '{now}');
     INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
     VALUES ('runs', 'attributes', 'runs', '{now}');
@@ -783,9 +820,42 @@ def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE catchments ADD COLUMN runoff_coefficient_note TEXT")
 
 
+def _migrate_3_to_4(conn: sqlite3.Connection) -> None:
+    """Schema 3 -> 4 (task 5.1): add the whole ``design_events`` table.
+
+    A schema-3 database has no ``design_events`` table at all, so this is a
+    plain ``CREATE TABLE`` (unlike the two ``ALTER TABLE`` migrations above)
+    plus the matching ``gpkg_contents`` registration row every attribute
+    table needs -- see :func:`_schema_sql`'s identical DDL for a freshly
+    created database. No existing table's rows are touched.
+    """
+    conn.execute(
+        """
+        CREATE TABLE design_events (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            idf_id TEXT NOT NULL,
+            return_periods_json TEXT NOT NULL,
+            duration_min REAL NOT NULL,
+            climate_uplift REAL NOT NULL DEFAULT 1.0,
+            created_at_utc TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (idf_id) REFERENCES idf_curves(id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+        VALUES ('design_events', 'attributes', 'design_events', ?)
+        """,
+        (_now_iso(),),
+    )
+
+
 MIGRATIONS: Dict[int, MigrationFunc] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
+    3: _migrate_3_to_4,
 }
 """Registry of ``from_version -> migration function``.
 
@@ -1525,6 +1595,95 @@ class ModelGeoPackage:
             "timestep_min": row[3],
             "data": json.loads(row[4]),
         }
+
+    # -- design events (schema 4, task 5.1) -------------------------------
+
+    def write_design_event(
+        self,
+        event_id: str,
+        name: str,
+        idf_id: str,
+        return_periods_yr: Sequence[float],
+        duration_min: float,
+        climate_uplift: float = 1.0,
+        created_at_utc: str = "",
+    ) -> None:
+        """Insert one design-event definition.
+
+        A design event is a return-period set, a duration and a **climate
+        uplift multiplier**, referencing one ``idf_curves`` row by id. The
+        uplift is stored here and nowhere else: it is never written into
+        ``idf_curves.data_json``, so the same stored IDF curve serves any
+        number of design events at different uplifts, and storing an event
+        with a non-1.0 uplift never changes the ``idf_curves`` row it
+        references -- see :mod:`qdrainage.hydrology.scenario`'s module
+        docstring on why uplift is a first-class field, never baked into a
+        rainfall value.
+
+        Args:
+            event_id: Unique identifier.
+            name: User-facing label.
+            idf_id: Id of the row in ``idf_curves`` this event samples.
+            return_periods_yr: Return periods, years.
+            duration_min: Storm duration, minutes, shared by every return
+                period in the set.
+            climate_uplift: Uplift multiplier, dimensionless (1.0 = none).
+            created_at_utc: ISO-8601 UTC timestamp; informational.
+
+        Raises:
+            sqlite3.IntegrityError: If ``idf_id`` does not exist.
+        """
+        self._conn.execute(
+            """
+            INSERT INTO design_events (
+                id, name, idf_id, return_periods_json, duration_min,
+                climate_uplift, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                name,
+                idf_id,
+                json.dumps(list(return_periods_yr)),
+                duration_min,
+                climate_uplift,
+                created_at_utc,
+            ),
+        )
+        self._conn.commit()
+
+    def read_design_event(self, event_id: str) -> Dict[str, Any]:
+        """Read back one design-event definition.
+
+        Raises:
+            KeyError: If no design event has this id.
+        """
+        row = self._conn.execute(
+            """
+            SELECT id, name, idf_id, return_periods_json, duration_min,
+                   climate_uplift, created_at_utc
+            FROM design_events WHERE id = ?
+            """,
+            (event_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(event_id)
+        return {
+            "id": row[0],
+            "name": row[1],
+            "idf_id": row[2],
+            "return_periods_yr": tuple(json.loads(row[3])),
+            "duration_min": row[4],
+            "climate_uplift": row[5],
+            "created_at_utc": row[6],
+        }
+
+    def list_design_event_ids(self) -> Tuple[str, ...]:
+        """All design-event ids, insertion order."""
+        rows = self._conn.execute(
+            "SELECT id FROM design_events ORDER BY rowid"
+        ).fetchall()
+        return tuple(row[0] for row in rows)
 
     # -- scenarios ------------------------------------------------------
 

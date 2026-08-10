@@ -405,13 +405,16 @@ def _make_catchment(catchment_id="C-01", **overrides):
     return Catchment(**kwargs)
 
 
-def test_current_schema_version_is_3():
-    # Pinned explicitly: task 4.3 adds tc_by_method_json via a 1 -> 2
-    # migration and task 4.5 adds cn_note/runoff_coefficient_note via a
-    # 2 -> 3 migration, so a regression that forgets to bump this constant
-    # (while still changing the DDL) would silently ship an inconsistent
-    # schema.
-    assert CURRENT_SCHEMA_VERSION == 3
+def test_current_schema_version_is_at_least_3():
+    # Pinned as a floor, not an exact value: task 4.3 adds
+    # tc_by_method_json via a 1 -> 2 migration and task 4.5 adds
+    # cn_note/runoff_coefficient_note via a 2 -> 3 migration, so a
+    # regression that forgets to bump this constant (while still changing
+    # the DDL) would silently ship an inconsistent schema. Later tasks
+    # (5.1 adds design_events via 3 -> 4) bump it further -- see
+    # tests/test_rainfall_store.py::test_current_schema_version_is_4 for
+    # the exact value this build expects.
+    assert CURRENT_SCHEMA_VERSION >= 3
 
 
 def test_fresh_model_has_tc_by_method_json_column(model):
@@ -452,6 +455,27 @@ def test_schema_1_database_migrates_to_current_and_gains_the_columns(gpkg_path):
             path_slope_1085 REAL, tc_minutes REAL, tc_method TEXT, cn REAL,
             runoff_coefficient REAL, outlet_x REAL, outlet_y REAL,
             params_stale INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    # A real GeoPackage always has gpkg_contents; the 3 -> 4 migration
+    # (task 5.1) registers the new design_events table in it, so a
+    # schema-1-shaped test file needs this minimal shell too.
+    conn.execute(
+        """
+        CREATE TABLE gpkg_contents (
+            table_name TEXT NOT NULL PRIMARY KEY, data_type TEXT NOT NULL,
+            identifier TEXT UNIQUE, description TEXT DEFAULT '',
+            last_change TEXT NOT NULL, min_x DOUBLE, min_y DOUBLE,
+            max_x DOUBLE, max_y DOUBLE, srs_id INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE idf_curves (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT '', data_json TEXT NOT NULL
         )
         """
     )

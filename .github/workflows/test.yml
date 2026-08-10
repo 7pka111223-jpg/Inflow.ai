@@ -48,25 +48,53 @@ jobs:
     # (not an error) on any runner without QGIS -- this job is the only
     # place it actually runs.
     runs-on: ubuntu-latest
-    container:
-      image: qgis/qgis:release-3_40
-    env:
-      # pytest-qgis initialises a real QgsApplication; there is no X
-      # display inside this container, so Qt must render offscreen.
-      QT_QPA_PLATFORM: offscreen
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install the plugin's test dependencies
+      # The image tag is resolved at run time rather than pinned in a
+      # `container:` block. A `container:` whose manifest is missing fails
+      # the job during setup, before any step runs and before the logs say
+      # anything useful about the plugin -- which is exactly what happened
+      # with `qgis/qgis:release-3_40`, a tag that does not exist. Trying a
+      # list here means a retired or renamed tag degrades to the next
+      # candidate instead of killing the run. Pinned patch versions come
+      # first so a green run is reproducible; the moving `ltr`/`stable`
+      # tags are the safety net.
+      - name: Resolve a usable QGIS image
+        id: qgis_image
         run: |
-          # A virtualenv with --system-site-packages inherits the qgis/
-          # PyQt/osgeo bindings baked into this image's system Python,
-          # while still letting pip install pytest/pytest-qgis without
-          # touching (or being blocked by) the system Python environment.
-          python3 -m venv --system-site-packages /tmp/qdrainage-test-venv
-          /tmp/qdrainage-test-venv/bin/python -m pip install --upgrade pip
-          /tmp/qdrainage-test-venv/bin/python -m pip install pytest pytest-qgis numpy
+          set -euo pipefail
+          for tag in 3.40.10 3.40 ltr stable latest; do
+            image="qgis/qgis:${tag}"
+            echo "Trying ${image} ..."
+            if docker pull --quiet "${image}" >/dev/null 2>&1; then
+              echo "image=${image}" >> "$GITHUB_OUTPUT"
+              echo "Using ${image}"
+              exit 0
+            fi
+          done
+          echo "::error::No usable qgis/qgis image found (tried 3.40.10 3.40 ltr stable latest)."
+          exit 1
 
       - name: Run QGIS integration tests
-        run: /tmp/qdrainage-test-venv/bin/python -m pytest tests/integration -v
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" -w /src \
+            -e QT_QPA_PLATFORM=offscreen \
+            "${{ steps.qgis_image.outputs.image }}" \
+            bash -lc '
+              set -euo pipefail
+              # Record which QGIS actually ran, so a green tick is
+              # attributable to a version rather than to whichever tag
+              # happened to resolve.
+              python3 -c "from qgis.core import Qgis; print(\"QGIS version:\", Qgis.QGIS_VERSION)"
+              # --system-site-packages inherits the qgis/PyQt/osgeo
+              # bindings baked into the image while still letting pip
+              # install pytest without touching the system environment.
+              python3 -m venv --system-site-packages /tmp/qdrainage-test-venv
+              /tmp/qdrainage-test-venv/bin/python -m pip install --quiet --upgrade pip
+              /tmp/qdrainage-test-venv/bin/python -m pip install --quiet pytest pytest-qgis numpy
+              /tmp/qdrainage-test-venv/bin/python -m pytest tests/integration -v
+            '

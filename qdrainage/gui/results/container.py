@@ -24,24 +24,34 @@ the strip's Tc/Ia/AMC/PRF/uplift text back with it, since those assumptions
 are what explain the numbers currently on screen, not what explains the
 most recent click of "Run".
 
-Where the runs come from
----------------------------
-This widget does not read the model GeoPackage itself. It holds an
-in-memory cache of whichever :class:`~qdrainage.hydrology.results.RunResult`
-objects :meth:`add_run` has been given -- normally every run
-:class:`~qdrainage.gui.run_panel.RunPanelWidget` completes in the current
-session (the dock forwards ``run_panel.last_result`` once per completed run;
-see that module's docstring). This is a deliberate, existing limitation of
-the model schema this task's scope fence does not touch: only
-``hydrographs`` rows are persisted per run
-(:meth:`~qdrainage.model.gpkg.ModelGeoPackage.persist_run`), never the
-scalar :class:`~qdrainage.hydrology.results.CatchmentEventResult` peaks a
-Rational-method run produces -- so a past run cannot, in general, be fully
-reconstructed from the GeoPackage alone across sessions. Comparing two runs
-in this build therefore means comparing two runs completed in the *current*
-session; :meth:`~qdrainage.gui.dock.QDrainageDock._set_model` clears this
-cache when the open model changes, so a run from a previously open model is
-never shown against a different model's catchments.
+Where the runs come from (task 5.6: reads the model, not an in-memory cache)
+------------------------------------------------------------------------------
+This widget used to hold an in-memory cache of whichever
+:class:`~qdrainage.hydrology.results.RunResult` objects :meth:`add_run` had
+been given in the current session -- a run survived only as long as the QGIS
+session that computed it. Task 5.6 added ``catchment_results`` to the model
+schema and
+:meth:`~qdrainage.model.gpkg.ModelGeoPackage.read_run_result`, which rebuilds
+a complete :class:`~qdrainage.hydrology.results.RunResult` (peaks *and*
+hydrographs) straight from the open ``.gpkg`` file, so this widget now reads
+every run through that method instead of caching one. :meth:`set_model` --
+called by :meth:`~qdrainage.gui.dock.QDrainageDock._set_model` whenever the
+open model changes, including to ``None`` when it closes -- points the
+selector at
+:meth:`~qdrainage.model.gpkg.ModelGeoPackage.list_run_ids`, so **every run
+ever saved to this model, from any past session, is on offer**, not only
+runs completed since the dock was opened. :meth:`add_run` still exists for
+the run panel's "a run just finished" notification, but only uses the
+:class:`~qdrainage.hydrology.results.RunResult` it is given to read off
+``run_id`` -- by the time it is called,
+:func:`~qdrainage.model.run_orchestration.run_and_save` has already
+persisted that run, so the numbers themselves are re-read from the model
+like any other run, never taken from the object in hand. A run written
+before schema 5 and migrated forward has no ``catchment_results`` rows;
+:meth:`~qdrainage.model.gpkg.ModelGeoPackage.read_run_result` raises
+:class:`~qdrainage.model.gpkg.IncompleteRunError` for it, and this widget
+treats that exactly like "id not found" (see :meth:`_read_run`) rather than
+crashing the dock over one unrecoverable historical run.
 
 Selection logic is pure and reused, not reimplemented
 ----------------------------------------------------------
@@ -59,11 +69,13 @@ contract for exactly what was and was not verified.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Optional
+from typing import Callable, List, Optional
 
 from qgis.PyQt.QtWidgets import QComboBox, QHBoxLayout, QLabel, QTabWidget, QVBoxLayout, QWidget
 
 from ...hydrology.results import RunResult
+from ...hydrology.scenario import Scenario
+from ...model.gpkg import IncompleteRunError, ModelGeoPackage
 from .controls_tab import ControlsTabWidget
 from .hydrographs_tab import HydrographsTabWidget
 from .scenario_selector import select_run
@@ -75,8 +87,10 @@ __all__ = ["ResultsTabsWidget"]
 class ResultsTabsWidget(QWidget):
     """Scenario selector + Summary/Hydrographs/Controls tabs.
 
-    Public surface: :meth:`add_run` (call once per newly completed run) and
-    :meth:`clear` (call when the open model changes).
+    Public surface: :meth:`set_model` (call whenever the open model
+    changes -- including to ``None`` when it closes), :meth:`add_run` (call
+    once per newly completed, already-persisted run) and :meth:`clear`
+    (equivalent to ``set_model(None)``).
     """
 
     def __init__(
@@ -87,11 +101,12 @@ class ResultsTabsWidget(QWidget):
         super().__init__(parent)
         self._on_run_selected = on_run_selected
 
-        # run_id -> RunResult, populated by add_run(); _order is
-        # most-recently-added first, which is also the combo box's order
-        # (a freshly completed run should be the obvious default choice).
-        self._runs: Dict[str, RunResult] = {}
-        self._order: List[str] = []
+        self._model: Optional[ModelGeoPackage] = None
+
+        # run ids on offer, most-recently-saved first -- this is display
+        # order only; the numbers themselves are always re-read from
+        # self._model via _read_run, never cached (task 5.6).
+        self._run_ids: List[str] = []
 
         layout = QVBoxLayout(self)
 
@@ -131,35 +146,72 @@ class ResultsTabsWidget(QWidget):
     # Public surface
     # ------------------------------------------------------------------
 
+    def set_model(self, model: Optional[ModelGeoPackage]) -> None:
+        """Point the selector at a (newly opened) model, or forget every run.
+
+        Args:
+            model: The now-open model, or ``None`` when no model is open
+                (or the previous one just closed). Every run
+                :meth:`~qdrainage.model.gpkg.ModelGeoPackage.list_run_ids`
+                names is offered, most-recently-saved first -- including
+                runs saved in an earlier session, now that task 5.6 reads
+                them back from the file instead of an in-memory cache. Call
+                this whenever the open model changes; a run computed
+                against a previous model's catchments must never be shown
+                after a different model is opened.
+        """
+        self._model = model
+        run_ids = list(model.list_run_ids()) if model is not None else []
+        run_ids.reverse()  # most-recently-saved first, as the combo shows it
+        self._run_ids = run_ids
+        self._refresh_combo(select_run_id=run_ids[0] if run_ids else None)
+
     def add_run(self, run_result: RunResult) -> None:
         """Register a newly completed run and select it.
 
         Args:
-            run_result: The run to add. Re-adding a ``run_id`` already
-                present replaces that entry in place (its position in the
-                selector does not change) -- runs are immutable once
-                computed, so this only matters for a caller re-registering
-                the same run, which is harmless.
+            run_result: The just-completed run. Only
+                :attr:`~qdrainage.hydrology.results.RunResult.run_id` is
+                used -- by the time the run panel hands this widget a
+                result, :func:`~qdrainage.model.run_orchestration.run_and_save`
+                has already persisted it to :attr:`self._model`, so it is
+                read back from there like any other run rather than taken
+                from this object (task 5.6: one source of truth for a run's
+                numbers, not two). Re-adding a ``run_id`` already present
+                just re-selects it -- its position in the selector does not
+                change.
         """
-        is_new = run_result.run_id not in self._runs
-        self._runs[run_result.run_id] = run_result
-        if is_new:
-            self._order.insert(0, run_result.run_id)
+        if run_result.run_id not in self._run_ids:
+            self._run_ids.insert(0, run_result.run_id)
         self._refresh_combo(select_run_id=run_result.run_id)
 
     def clear(self) -> None:
-        """Forget every cached run -- call when the open model changes.
+        """Forget every run and detach from the model -- equivalent to
+        ``set_model(None)``."""
+        self.set_model(None)
 
-        See the module docstring's "Where the runs come from" section: a
-        run computed against one model's catchments must never be shown
-        after a different model is opened.
+    # ------------------------------------------------------------------
+    # Reading a run from the model (task 5.6: no in-memory cache)
+    # ------------------------------------------------------------------
+
+    def _read_run(self, run_id: str) -> Optional[RunResult]:
+        """Read one run back from :attr:`self._model`.
+
+        Returns ``None`` -- treated identically to "this id is not on
+        offer" -- if no model is open, or the run has no
+        ``catchment_results`` rows (:class:`~qdrainage.model.gpkg.IncompleteRunError`:
+        a run saved before schema 5 and migrated forward; see the module
+        docstring). Any other lookup failure (a ``run_id`` that genuinely
+        does not exist) is a programming error in this widget, since every
+        id it offers came from :meth:`~qdrainage.model.gpkg.ModelGeoPackage.list_run_ids`
+        moments earlier, and is left to propagate rather than hidden.
         """
-        self._runs = {}
-        self._order = []
-        self._run_combo.blockSignals(True)
-        self._run_combo.clear()
-        self._run_combo.blockSignals(False)
-        self._apply_selection(None)
+        if self._model is None:
+            return None
+        try:
+            return self._model.read_run_result(run_id)
+        except IncompleteRunError:
+            return None
 
     # ------------------------------------------------------------------
     # Combo box <-> pure selection logic
@@ -168,19 +220,35 @@ class ResultsTabsWidget(QWidget):
     def _refresh_combo(self, select_run_id: Optional[str]) -> None:
         self._run_combo.blockSignals(True)
         self._run_combo.clear()
-        for run_id in self._order:
-            scenario = self._runs[run_id].scenario
-            label = self.tr("{0} -- {1}").format(scenario.name or run_id, run_id)
+        for run_id in self._run_ids:
+            scenario = self._scenario_for(run_id)
+            name = scenario.name if scenario is not None else ""
+            label = self.tr("{0} -- {1}").format(name or run_id, run_id)
             self._run_combo.addItem(label, run_id)
         self._run_combo.blockSignals(False)
 
         target = select_run_id if select_run_id is not None else None
-        options = [(run_id, self._runs[run_id].scenario) for run_id in self._order]
+        options = [(run_id, self._scenario_for(run_id)) for run_id in self._run_ids]
+        options = [(run_id, scenario) for run_id, scenario in options if scenario is not None]
         selected = select_run(options, target)
         if selected.found and selected.run_id is not None:
-            index = self._order.index(selected.run_id)
+            index = self._run_ids.index(selected.run_id)
             self._run_combo.setCurrentIndex(index)
         self._select_run_id(selected.run_id if selected.found else None)
+
+    def _scenario_for(self, run_id: str) -> Optional[Scenario]:
+        """The run's scenario, for a combo label -- a lighter read than
+        :meth:`_read_run` (no hydrograph or catchment-result rows), or
+        ``None`` if it cannot be read (mirrors :meth:`_read_run`'s
+        treatment of an unreadable run)."""
+        if self._model is None:
+            return None
+        try:
+            run = self._model.read_run(run_id)
+            scenario, _fingerprint = self._model.read_scenario(run["scenario_id"])
+            return scenario
+        except (KeyError, IncompleteRunError):
+            return None
 
     def _on_combo_changed(self, index: int) -> None:
         run_id = self._run_combo.itemData(index) if index >= 0 else None
@@ -191,9 +259,10 @@ class ResultsTabsWidget(QWidget):
         # does this id resolve to" -- including the "id not present" case
         # (e.g. immediately after clear()), which must not silently fall
         # back to some other run. See qdrainage.gui.results.scenario_selector.
-        options = [(rid, self._runs[rid].scenario) for rid in self._order]
+        options = [(rid, self._scenario_for(rid)) for rid in self._run_ids]
+        options = [(rid, scenario) for rid, scenario in options if scenario is not None]
         selected = select_run(options, run_id)
-        result = self._runs.get(selected.run_id) if selected.found and selected.run_id is not None else None
+        result = self._read_run(selected.run_id) if selected.found and selected.run_id is not None else None
         self._apply_selection(result)
 
     # ------------------------------------------------------------------
@@ -214,7 +283,7 @@ class ResultsTabsWidget(QWidget):
             self._on_run_selected(run_result)
 
     def _update_empty_state(self) -> None:
-        has_runs = bool(self._order)
+        has_runs = bool(self._run_ids)
         self._tabs.setVisible(has_runs)
         self._run_combo.setVisible(has_runs)
         self._empty_label.setVisible(not has_runs)

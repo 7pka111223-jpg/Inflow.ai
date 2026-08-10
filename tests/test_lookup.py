@@ -446,6 +446,9 @@ def test_schema_2_file_migrates_to_schema_3_and_gains_note_columns(gpkg_path):
     # 3 -> 4 migration has something to do when this file is re-opened.
     conn.execute("DROP TABLE design_events")
     conn.execute("DELETE FROM gpkg_contents WHERE table_name = 'design_events'")
+    # Same for catchment_results (task 5.6's 4 -> 5 migration).
+    conn.execute("DROP TABLE catchment_results")
+    conn.execute("DELETE FROM gpkg_contents WHERE table_name = 'catchment_results'")
     conn.execute("UPDATE meta SET schema_version = 2 WHERE id = 1")
     conn.commit()
     columns_before = {row[1] for row in conn.execute("PRAGMA table_info(catchments)")}

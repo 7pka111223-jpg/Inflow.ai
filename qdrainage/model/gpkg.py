@@ -38,6 +38,15 @@ Application tables
 * ``runs`` -- one row per :class:`~qdrainage.hydrology.results.RunResult`.
 * ``hydrographs`` (long format) -- one row per
   :class:`~qdrainage.hydrology.results.HydrographRow`.
+* ``catchment_results`` (schema 5, task 5.6) -- one row per
+  :class:`~qdrainage.hydrology.results.CatchmentEventResult`: the scalar
+  peak and every per-event assumption/derived value that
+  :meth:`ModelGeoPackage.read_run_result` needs to rebuild a full
+  :class:`~qdrainage.hydrology.results.RunResult` from disk, so a run
+  survives closing and reopening the model, not just the current session.
+  Written inside :meth:`ModelGeoPackage.persist_run`'s existing single
+  transaction, alongside ``runs`` and ``hydrographs`` -- a cancelled run
+  leaves none of the three behind.
 
 Boundaries
 ----------
@@ -80,8 +89,10 @@ import struct
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..hydrology.catchment import Catchment, Point2D
-from ..hydrology.results import HydrographRow, RunResult
-from ..hydrology.scenario import Scenario
+from ..hydrology.hydrographs import HydrographBasis
+from ..hydrology.losses import AMCCondition, IaFormulation
+from ..hydrology.results import CatchmentEventResult, HydrographRow, RunResult
+from ..hydrology.scenario import HydrographMethod, Scenario
 from ..hydrology.tc import TcMethod
 
 __all__ = [
@@ -90,6 +101,7 @@ __all__ = [
     "SchemaVersionError",
     "MigrationError",
     "GeometryError",
+    "IncompleteRunError",
     # constants
     "GPKG_APPLICATION_ID",
     "GPKG_USER_VERSION",
@@ -161,6 +173,22 @@ class GeometryError(ModelError):
     """A geometry blob is not valid GeoPackage binary geometry."""
 
 
+class IncompleteRunError(ModelError):
+    """:meth:`ModelGeoPackage.read_run_result` was asked for a run whose
+    ``catchment_results`` rows do not exist.
+
+    This happens for exactly one reason: the ``runs`` row was written by a
+    build older than schema 5 (task 5.6), before ``catchment_results``
+    existed, and the file was then migrated forward -- migration only adds
+    the empty table, it cannot retroactively invent the scalar peaks an
+    older write never recorded (see :func:`_migrate_4_to_5`). Raised rather
+    than returning a silently empty :class:`~qdrainage.hydrology.results.RunResult`,
+    since a reader that got an empty-but-valid result back would have no way
+    to distinguish "this run genuinely computed nothing" from "this run's
+    peaks were lost before this schema existed".
+    """
+
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -172,7 +200,7 @@ GPKG_APPLICATION_ID = 0x47504B47
 GPKG_USER_VERSION = 10300
 """SQLite ``user_version`` encoding GeoPackage version 1.3.0 as ``MMmmPP``."""
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 """The ``meta.schema_version`` this build writes and expects to open.
 
 Version 2 (task 4.3) adds ``catchments.tc_by_method_json`` -- every Tc
@@ -195,6 +223,20 @@ strictly separate from any ``idf_curves`` row -- via the ``3 -> 4`` entry in
 their schema-1 DDL unchanged: their detailed payload shape is owned by
 :mod:`qdrainage.model.rainfall_store`, which reads and writes it through the
 existing generic ``data_json`` column rather than needing new columns.
+
+Version 5 (task 5.6) adds the whole ``catchment_results`` table -- the scalar
+per-(catchment, return period) peak and every other
+:class:`~qdrainage.hydrology.results.CatchmentEventResult` field, so
+:meth:`ModelGeoPackage.read_run_result` can rebuild a complete
+:class:`~qdrainage.hydrology.results.RunResult` from disk -- via the
+``4 -> 5`` entry in :data:`MIGRATIONS`. Before this, only ``hydrographs``
+(long-format ordinates) was persisted per run; a Rational-method run, which
+produces no hydrograph at all, left nothing durable behind. A file migrated
+from an older schema has a ``runs`` row with zero matching
+``catchment_results`` rows for any run written before the migration --
+:meth:`ModelGeoPackage.read_run_result` raises :class:`IncompleteRunError`
+for such a run rather than fabricating an empty result. Nothing about
+``hydrographs``' shape or the calculations that produce a run change.
 """
 
 _GEOMETRY_MAGIC = b"GP"
@@ -214,6 +256,7 @@ ATTRIBUTE_TABLES = (
     "scenarios",
     "runs",
     "hydrographs",
+    "catchment_results",
 )
 """Non-spatial tables -- registered in ``gpkg_contents`` with
 ``data_type='attributes'``."""
@@ -288,6 +331,36 @@ def _bool_to_int(value: bool) -> int:
 
 def _int_to_bool(value: Optional[int]) -> bool:
     return bool(value)
+
+
+def _bool_to_int_or_none(value: Optional[bool]) -> Optional[int]:
+    """As :func:`_bool_to_int`, but ``None`` stays ``None`` -- for the
+    tri-state ``Optional[bool]`` fields :class:`CatchmentEventResult` carries
+    (e.g. ``amc_conversion_applied``, which is ``None`` for a Rational-method
+    row rather than either ``True`` or ``False``)."""
+    return None if value is None else _bool_to_int(value)
+
+
+def _int_to_bool_or_none(value: Optional[int]) -> Optional[bool]:
+    """Inverse of :func:`_bool_to_int_or_none`."""
+    return None if value is None else bool(value)
+
+
+def _tc_by_method_to_json(tc_by_method: Mapping[TcMethod, Optional[float]]) -> str:
+    """Serialise :attr:`CatchmentEventResult.tc_by_method` (enum keys) to
+    JSON (string keys) -- the same shape as ``catchments.tc_by_method_json``,
+    which already stores this mapping by string key."""
+    return json.dumps(
+        {
+            (key.value if isinstance(key, TcMethod) else key): value
+            for key, value in tc_by_method.items()
+        }
+    )
+
+
+def _tc_by_method_from_json(data: str) -> Dict[TcMethod, Optional[float]]:
+    """Inverse of :func:`_tc_by_method_to_json`."""
+    return {TcMethod(key): value for key, value in json.loads(data).items()}
 
 
 # ---------------------------------------------------------------------------
@@ -726,6 +799,48 @@ def _schema_sql(srs_id: int) -> str:
     );
 
     -- ------------------------------------------------------------------
+    -- catchment_results (schema 5, task 5.6): one row per
+    -- CatchmentEventResult -- the scalar peak plus every per-event
+    -- assumption/derived value, so a run's peaks (not just its
+    -- hydrographs) survive closing and reopening the model.
+    -- ------------------------------------------------------------------
+    CREATE TABLE catchment_results (
+        run_id TEXT NOT NULL,
+        catchment_id TEXT NOT NULL,
+        catchment_name TEXT NOT NULL,
+        return_period_yr REAL NOT NULL,
+        duration_min REAL NOT NULL,
+        method TEXT NOT NULL,
+        area_m2 REAL NOT NULL,
+        peak_cumecs REAL NOT NULL,
+        tc_minutes REAL NOT NULL,
+        tc_method TEXT NOT NULL,
+        tc_raw_minutes REAL NOT NULL,
+        tc_floored INTEGER NOT NULL,
+        tc_by_method_json TEXT NOT NULL DEFAULT '{{}}',
+        rainfall_depth_mm REAL,
+        intensity_mm_per_hr REAL,
+        climate_uplift REAL NOT NULL DEFAULT 1.0,
+        idf_name TEXT NOT NULL DEFAULT '',
+        runoff_coefficient REAL,
+        curve_number_input REAL,
+        curve_number_used REAL,
+        ia_formulation TEXT,
+        amc TEXT,
+        amc_conversion_applied INTEGER,
+        runoff_depth_mm REAL,
+        runoff_volume_m3 REAL,
+        time_to_peak_s REAL,
+        timestep_s REAL,
+        peak_rate_factor REAL,
+        hydrograph_basis TEXT,
+        hydrograph_is_approximate INTEGER NOT NULL DEFAULT 0,
+        warnings_json TEXT NOT NULL DEFAULT '[]',
+        FOREIGN KEY (run_id) REFERENCES runs(id),
+        UNIQUE (run_id, catchment_id, return_period_yr)
+    );
+
+    -- ------------------------------------------------------------------
     -- gpkg_spatial_ref_sys: the two mandated rows plus the model's own
     -- ------------------------------------------------------------------
     INSERT INTO gpkg_spatial_ref_sys
@@ -771,6 +886,8 @@ def _schema_sql(srs_id: int) -> str:
     VALUES ('runs', 'attributes', 'runs', '{now}');
     INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
     VALUES ('hydrographs', 'attributes', 'hydrographs', '{now}');
+    INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+    VALUES ('catchment_results', 'attributes', 'catchment_results', '{now}');
     """.format(
         connection_endpoint_checks=connection_endpoint_checks,
         connection_triggers=connection_triggers,
@@ -859,10 +976,76 @@ def _migrate_3_to_4(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_4_to_5(conn: sqlite3.Connection) -> None:
+    """Schema 4 -> 5 (task 5.6): add the whole ``catchment_results`` table.
+
+    A schema-4 database has no ``catchment_results`` table at all, so this
+    is a plain ``CREATE TABLE`` (unlike the two ``ALTER TABLE`` migrations
+    above) plus the matching ``gpkg_contents`` registration row every
+    attribute table needs -- see :func:`_schema_sql`'s identical DDL for a
+    freshly created database. No existing table's rows are touched.
+
+    Any ``runs`` row already in the file predates this table, so it ends up
+    with zero matching ``catchment_results`` rows after this migration --
+    that run's scalar peaks were never recorded and cannot be recovered by
+    a schema migration (they would have to be recomputed, which is outside
+    what a migration does). :meth:`ModelGeoPackage.read_run_result` raises
+    :class:`IncompleteRunError` for such a run rather than fabricating an
+    empty result -- see that method's docstring.
+    """
+    conn.execute(
+        """
+        CREATE TABLE catchment_results (
+            run_id TEXT NOT NULL,
+            catchment_id TEXT NOT NULL,
+            catchment_name TEXT NOT NULL,
+            return_period_yr REAL NOT NULL,
+            duration_min REAL NOT NULL,
+            method TEXT NOT NULL,
+            area_m2 REAL NOT NULL,
+            peak_cumecs REAL NOT NULL,
+            tc_minutes REAL NOT NULL,
+            tc_method TEXT NOT NULL,
+            tc_raw_minutes REAL NOT NULL,
+            tc_floored INTEGER NOT NULL,
+            tc_by_method_json TEXT NOT NULL DEFAULT '{}',
+            rainfall_depth_mm REAL,
+            intensity_mm_per_hr REAL,
+            climate_uplift REAL NOT NULL DEFAULT 1.0,
+            idf_name TEXT NOT NULL DEFAULT '',
+            runoff_coefficient REAL,
+            curve_number_input REAL,
+            curve_number_used REAL,
+            ia_formulation TEXT,
+            amc TEXT,
+            amc_conversion_applied INTEGER,
+            runoff_depth_mm REAL,
+            runoff_volume_m3 REAL,
+            time_to_peak_s REAL,
+            timestep_s REAL,
+            peak_rate_factor REAL,
+            hydrograph_basis TEXT,
+            hydrograph_is_approximate INTEGER NOT NULL DEFAULT 0,
+            warnings_json TEXT NOT NULL DEFAULT '[]',
+            FOREIGN KEY (run_id) REFERENCES runs(id),
+            UNIQUE (run_id, catchment_id, return_period_yr)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO gpkg_contents (table_name, data_type, identifier, last_change)
+        VALUES ('catchment_results', 'attributes', 'catchment_results', ?)
+        """,
+        (_now_iso(),),
+    )
+
+
 MIGRATIONS: Dict[int, MigrationFunc] = {
     1: _migrate_1_to_2,
     2: _migrate_2_to_3,
     3: _migrate_3_to_4,
+    4: _migrate_4_to_5,
 }
 """Registry of ``from_version -> migration function``.
 
@@ -1939,6 +2122,256 @@ class ModelGeoPackage:
             ],
         )
 
+    # -- catchment_results (schema 5, task 5.6) --------------------------
+
+    _CATCHMENT_RESULT_COLUMNS = (
+        "run_id", "catchment_id", "catchment_name", "return_period_yr",
+        "duration_min", "method", "area_m2", "peak_cumecs",
+        "tc_minutes", "tc_method", "tc_raw_minutes", "tc_floored",
+        "tc_by_method_json", "rainfall_depth_mm", "intensity_mm_per_hr",
+        "climate_uplift", "idf_name", "runoff_coefficient",
+        "curve_number_input", "curve_number_used", "ia_formulation", "amc",
+        "amc_conversion_applied", "runoff_depth_mm", "runoff_volume_m3",
+        "time_to_peak_s", "timestep_s", "peak_rate_factor",
+        "hydrograph_basis", "hydrograph_is_approximate", "warnings_json",
+    )
+
+    def write_catchment_result_rows(self, results: Sequence[CatchmentEventResult]) -> None:
+        """Insert scalar per-catchment-event results.
+
+        The counterpart write for hydrograph ordinates is
+        :meth:`write_hydrograph_rows`; both are a single ``executemany`` --
+        a run's ``catchment_results`` is catchments x return periods, never
+        a row-by-row loop.
+
+        Raises:
+            sqlite3.IntegrityError: If a row's ``run_id`` does not exist, or
+                a ``(run_id, catchment_id, return_period_yr)`` tuple is
+                already present (the table's ``UNIQUE`` constraint).
+        """
+        self._insert_catchment_result_rows(results)
+        self._conn.commit()
+
+    def _insert_catchment_result_rows(self, results: Sequence[CatchmentEventResult]) -> None:
+        """``executemany`` insert of catchment-result rows without
+        committing. See :meth:`write_catchment_result_rows`."""
+        placeholders = ", ".join("?" for _ in self._CATCHMENT_RESULT_COLUMNS)
+        self._conn.executemany(
+            "INSERT INTO catchment_results ({0}) VALUES ({1})".format(
+                ", ".join(self._CATCHMENT_RESULT_COLUMNS), placeholders
+            ),
+            [self._catchment_result_to_row(result) for result in results],
+        )
+
+    @staticmethod
+    def _catchment_result_to_row(result: CatchmentEventResult) -> Tuple[Any, ...]:
+        return (
+            result.run_id,
+            result.catchment_id,
+            result.catchment_name,
+            result.return_period_yr,
+            result.duration_min,
+            result.method.value,
+            result.area_m2,
+            result.peak_cumecs,
+            result.tc_minutes,
+            result.tc_method.value,
+            result.tc_raw_minutes,
+            _bool_to_int(result.tc_floored),
+            _tc_by_method_to_json(result.tc_by_method),
+            result.rainfall_depth_mm,
+            result.intensity_mm_per_hr,
+            result.climate_uplift,
+            result.idf_name,
+            result.runoff_coefficient,
+            result.curve_number_input,
+            result.curve_number_used,
+            result.ia_formulation.value if result.ia_formulation is not None else None,
+            result.amc.value if result.amc is not None else None,
+            _bool_to_int_or_none(result.amc_conversion_applied),
+            result.runoff_depth_mm,
+            result.runoff_volume_m3,
+            result.time_to_peak_s,
+            result.timestep_s,
+            result.peak_rate_factor,
+            result.hydrograph_basis.value if result.hydrograph_basis is not None else None,
+            _bool_to_int(result.hydrograph_is_approximate),
+            json.dumps(list(result.warnings)),
+        )
+
+    @staticmethod
+    def _row_to_catchment_result(row: Sequence[Any]) -> CatchmentEventResult:
+        (
+            run_id, catchment_id, catchment_name, return_period_yr,
+            duration_min, method, area_m2, peak_cumecs,
+            tc_minutes, tc_method, tc_raw_minutes, tc_floored,
+            tc_by_method_json, rainfall_depth_mm, intensity_mm_per_hr,
+            climate_uplift, idf_name, runoff_coefficient,
+            curve_number_input, curve_number_used, ia_formulation, amc,
+            amc_conversion_applied, runoff_depth_mm, runoff_volume_m3,
+            time_to_peak_s, timestep_s, peak_rate_factor,
+            hydrograph_basis, hydrograph_is_approximate, warnings_json,
+        ) = row
+        return CatchmentEventResult(
+            run_id=run_id,
+            catchment_id=catchment_id,
+            catchment_name=catchment_name,
+            return_period_yr=return_period_yr,
+            duration_min=duration_min,
+            method=HydrographMethod(method),
+            area_m2=area_m2,
+            peak_cumecs=peak_cumecs,
+            tc_minutes=tc_minutes,
+            tc_method=TcMethod(tc_method),
+            tc_raw_minutes=tc_raw_minutes,
+            tc_floored=_int_to_bool(tc_floored),
+            tc_by_method=_tc_by_method_from_json(tc_by_method_json),
+            rainfall_depth_mm=rainfall_depth_mm,
+            intensity_mm_per_hr=intensity_mm_per_hr,
+            climate_uplift=climate_uplift,
+            idf_name=idf_name,
+            runoff_coefficient=runoff_coefficient,
+            curve_number_input=curve_number_input,
+            curve_number_used=curve_number_used,
+            ia_formulation=IaFormulation(ia_formulation) if ia_formulation is not None else None,
+            amc=AMCCondition(amc) if amc is not None else None,
+            amc_conversion_applied=_int_to_bool_or_none(amc_conversion_applied),
+            runoff_depth_mm=runoff_depth_mm,
+            runoff_volume_m3=runoff_volume_m3,
+            time_to_peak_s=time_to_peak_s,
+            timestep_s=timestep_s,
+            peak_rate_factor=peak_rate_factor,
+            hydrograph_basis=HydrographBasis(hydrograph_basis) if hydrograph_basis is not None else None,
+            hydrograph_is_approximate=_int_to_bool(hydrograph_is_approximate),
+            warnings=tuple(json.loads(warnings_json)),
+        )
+
+    def read_catchment_result_rows(self, run_id: str) -> Tuple[CatchmentEventResult, ...]:
+        """Read back every scalar result for one run.
+
+        Args:
+            run_id: The run to read.
+
+        Returns:
+            One :class:`~qdrainage.hydrology.results.CatchmentEventResult`
+            per stored row, in insertion order (the same catchment x
+            return-period order :func:`~qdrainage.hydrology.results.run_scenario`
+            computed them in). Empty if the run has no rows -- either a run
+            that genuinely has none, or one written before schema 5 and
+            migrated forward; see :meth:`read_run_result`, which is explicit
+            about telling the two apart.
+        """
+        rows = self._conn.execute(
+            "SELECT {0} FROM catchment_results WHERE run_id = ? ORDER BY rowid".format(
+                ", ".join(self._CATCHMENT_RESULT_COLUMNS)
+            ),
+            (run_id,),
+        ).fetchall()
+        return tuple(self._row_to_catchment_result(row) for row in rows)
+
+    def read_all_hydrograph_rows(self, run_id: str) -> Tuple[HydrographRow, ...]:
+        """Read back every hydrograph ordinate for one run.
+
+        Unlike :meth:`read_hydrograph_rows` (one catchment, one return
+        period), this is every ordinate the run wrote, in
+        ``(catchment_id, return_period_yr, t_seconds)`` order -- what
+        :meth:`read_run_result` needs to rebuild
+        :attr:`~qdrainage.hydrology.results.RunResult.hydrograph_rows`
+        whole.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT run_id, catchment_id, return_period_yr, t_seconds, q_cumecs
+            FROM hydrographs
+            WHERE run_id = ?
+            ORDER BY catchment_id, return_period_yr, t_seconds
+            """,
+            (run_id,),
+        ).fetchall()
+        return tuple(
+            HydrographRow(
+                run_id=row[0],
+                catchment_id=row[1],
+                return_period_yr=row[2],
+                t_seconds=row[3],
+                q_cumecs=row[4],
+            )
+            for row in rows
+        )
+
+    def read_run_result(self, run_id: str) -> RunResult:
+        """Rebuild a complete :class:`~qdrainage.hydrology.results.RunResult`
+        from disk.
+
+        This is what lets a run survive closing and reopening the model: a
+        fresh :class:`ModelGeoPackage` opened on the same file can hand this
+        method a ``run_id`` from :meth:`list_run_ids` and get back a
+        ``RunResult`` whose peaks
+        (:meth:`~qdrainage.hydrology.results.RunResult.peak_flows_cumecs`)
+        and hydrographs
+        (:meth:`~qdrainage.hydrology.results.RunResult.hydrograph`) equal
+        what :func:`~qdrainage.hydrology.results.run_scenario` originally
+        computed, in a different process, with no in-memory cache involved.
+
+        Args:
+            run_id: A run id, as returned by :meth:`list_run_ids`.
+
+        Returns:
+            The rebuilt :class:`~qdrainage.hydrology.results.RunResult`.
+            :attr:`~qdrainage.hydrology.results.RunResult.events` is always
+            empty -- design events are not stored per run (nothing in this
+            codebase reads that field back from a persisted run; see this
+            method's implementation note) -- and
+            :attr:`~qdrainage.hydrology.results.RunResult.scenario_fingerprint`
+            is the fingerprint stored alongside the scenario row, not a
+            freshly recomputed one, though the two are equal by construction
+            (see :meth:`persist_run`).
+
+        Raises:
+            KeyError: If no run has this id, or its ``scenario_id`` no
+                longer resolves to a stored scenario (should not happen for
+                a file this module wrote).
+            IncompleteRunError: If the run exists but has zero
+                ``catchment_results`` rows -- a run written before schema 5
+                (task 5.6) and then migrated forward. Its scalar peaks were
+                never recorded and cannot be recovered from the file; see
+                :class:`IncompleteRunError`.
+        """
+        run = self.read_run(run_id)
+        scenario, stored_fingerprint = self.read_scenario(run["scenario_id"])
+
+        catchment_results = self.read_catchment_result_rows(run_id)
+        if not catchment_results:
+            raise IncompleteRunError(
+                "read_run_result: run {0!r} has no catchment_results rows "
+                "-- it was written before schema 5 (task 5.6) added that "
+                "table and its scalar peaks were never recorded; only its "
+                "hydrograph ordinates (if any) survive".format(run_id)
+            )
+
+        catchment_ids: List[str] = []
+        seen_catchment_ids = set()
+        for result in catchment_results:
+            if result.catchment_id not in seen_catchment_ids:
+                seen_catchment_ids.add(result.catchment_id)
+                catchment_ids.append(result.catchment_id)
+
+        hydrograph_rows = self.read_all_hydrograph_rows(run_id)
+
+        return RunResult(
+            run_id=run["id"],
+            scenario=scenario,
+            scenario_fingerprint=stored_fingerprint,
+            created_at_utc=run["created_at"],
+            return_periods_yr=run["return_periods_yr"],
+            catchment_ids=tuple(catchment_ids),
+            events=(),
+            idf_name=run["idf_name"],
+            catchment_results=catchment_results,
+            hydrograph_rows=hydrograph_rows,
+            warnings=run["warnings"],
+        )
+
     # -- run persistence: versioned, atomic, deduplicated (task 5.2) -----
 
     def persist_run(self, result: RunResult) -> str:
@@ -1973,14 +2406,22 @@ class ModelGeoPackage:
            every earlier run's row, and its hydrographs, untouched.
         3. **Hydrograph rows.** ``result.hydrograph_rows``, batched via
            :meth:`_insert_hydrograph_rows`.
+        4. **Catchment-result rows** (schema 5, task 5.6). ``result.catchment_results``,
+           batched via :meth:`_insert_catchment_result_rows` -- the scalar
+           peak and every other :class:`~qdrainage.hydrology.results.CatchmentEventResult`
+           field, so :meth:`read_run_result` can rebuild this exact
+           ``RunResult`` from disk after the model is closed and reopened,
+           not just the hydrograph ordinates a Rational-method run (which
+           produces no hydrograph at all) would otherwise leave behind.
 
         If anything raises -- an integrity error, a caller-injected fault, a
         cancellation the caller detected right at this boundary and
         surfaced as an exception -- the whole transaction is rolled back
         before the exception propagates: no scenario row (not even a
         deduplicated pre-existing one is *touched*, since dedup never
-        writes), no run row and no hydrograph rows are left behind. A
-        cancelled run is exactly as if :meth:`persist_run` was never called.
+        writes), no run row, no hydrograph rows and no catchment-result rows
+        are left behind. A cancelled run is exactly as if :meth:`persist_run`
+        was never called.
 
         Args:
             result: A complete :class:`RunResult` from
@@ -1995,8 +2436,8 @@ class ModelGeoPackage:
             sqlite3.IntegrityError: If ``result.run_id`` already exists (a
                 run id collision -- see
                 :func:`~qdrainage.hydrology.results.new_run_id`) or a
-                hydrograph row violates the table's uniqueness constraint.
-                Rolled back before re-raising.
+                hydrograph or catchment-result row violates its table's
+                uniqueness constraint. Rolled back before re-raising.
         """
         self._conn.execute("BEGIN")
         try:
@@ -2010,6 +2451,7 @@ class ModelGeoPackage:
                 result.warnings,
             )
             self._insert_hydrograph_rows(result.hydrograph_rows)
+            self._insert_catchment_result_rows(result.catchment_results)
             self._conn.commit()
         except Exception:
             self._conn.rollback()

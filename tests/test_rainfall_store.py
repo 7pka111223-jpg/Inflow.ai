@@ -358,7 +358,10 @@ def test_read_ordinate_csv_rejects_malformed_file(tmp_path):
 
 
 def test_current_schema_version_is_4():
-    assert CURRENT_SCHEMA_VERSION == 4
+    # Schema 4 (task 5.1) is still a strict prefix of the current schema --
+    # task 5.6 (schema 5) only adds catchment_results on top; the
+    # design_events table this test file is about is unaffected.
+    assert CURRENT_SCHEMA_VERSION >= 4
 
 
 def test_fresh_model_has_design_events_table(model):

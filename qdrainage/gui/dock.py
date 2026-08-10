@@ -23,16 +23,23 @@ Results tabs
 :meth:`_on_results_run_selected` as its ``on_run_selected`` callback so the
 assumptions strip always reflects whichever run the selector currently has
 active (not necessarily the most recently executed one -- see that module's
-docstring). It does not read the model GeoPackage itself: :meth:`_refresh_all`
-forwards :attr:`~qdrainage.gui.run_panel.RunPanelWidget.last_result` into it
-via :meth:`~qdrainage.gui.results.container.ResultsTabsWidget.add_run`
+docstring). Since task 5.6, it reads every run straight from the open model
+GeoPackage (:meth:`~qdrainage.model.gpkg.ModelGeoPackage.read_run_result`)
+rather than caching anything itself: :meth:`_set_model` calls
+:meth:`~qdrainage.gui.results.container.ResultsTabsWidget.set_model` with
+the newly opened model, which repopulates the selector from
+:meth:`~qdrainage.model.gpkg.ModelGeoPackage.list_run_ids` -- every run ever
+saved to *this* model, including from an earlier session, not only runs
+completed since the dock was opened -- and a run from a previously open
+model can never be shown against a different model's catchments, since the
+old model is no longer what :meth:`set_model` points at. :meth:`_refresh_all`
+still forwards :attr:`~qdrainage.gui.run_panel.RunPanelWidget.last_result`
+into :meth:`~qdrainage.gui.results.container.ResultsTabsWidget.add_run`
 exactly once per newly completed run (tracked by :attr:`_last_added_run_id`,
-so a run already registered is not re-added on every unrelated refresh),
-and :meth:`_set_model` clears its
-cache so a run from a previously open model can never be shown against a
-different model's catchments -- see
-:mod:`qdrainage.gui.results.container`'s module docstring for why that
-cache, not the GeoPackage, is this build's source of truth for past runs.
+so a run already registered is not re-added on every unrelated refresh) --
+that call exists to select the just-finished run in the combo box, not to
+hand it any data the container could not already read back itself. See
+:mod:`qdrainage.gui.results.container`'s module docstring.
 
 Rainfall panel
 ---------------
@@ -1018,13 +1025,14 @@ class QDrainageDock(QDockWidget):
         self._model_path = path
         self._dem_area_m2 = None
 
-        # Task 5.4: forget every run cached in the results tabs -- a run
-        # computed against the previous model's catchments must never be
-        # shown once a different model is open. See
-        # qdrainage.gui.results.container's module docstring.
+        # Task 5.6: point the results tabs at the newly opened model -- a
+        # run computed against the previous model's catchments must never be
+        # shown once a different model is open, and every run this new
+        # model's list_run_ids() names (from any past session) becomes
+        # available. See qdrainage.gui.results.container's module docstring.
         self._last_added_run_id = None
         if self._results_tabs is not None:
-            self._results_tabs.clear()
+            self._results_tabs.set_model(self._model)
 
         # Best-effort: if a DEM was already registered on a previously
         # opened model, try to recover its footprint area for the coverage

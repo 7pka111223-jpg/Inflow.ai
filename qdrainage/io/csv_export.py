@@ -38,9 +38,16 @@ def _assumption_header_lines(scenario: Scenario) -> Tuple[str, ...]:
     Returns:
         Lines like ``"# Tc: kirpich (floor 5 min)"``, one per assumption.
         These are intended to be written at the top of a CSV file before the
-        data rows so the engineer can verify the assumptions used.
+        data rows so the engineer can verify the assumptions used. The
+        professional-use statement is included as the first comment line.
     """
-    return tuple("# {0}".format(line) for line in scenario.describe())
+    lines = [
+        "# QDrainage is a calculation aid, not a design authority. "
+        "All results must be reviewed and verified by a qualified engineer "
+        "against the applicable local drainage standard."
+    ]
+    lines.extend("# {0}".format(line) for line in scenario.describe())
+    return tuple(lines)
 
 
 def peak_flows_summary_csv(run_result: RunResult, scenario: Scenario) -> str:

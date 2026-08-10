@@ -341,3 +341,26 @@ def test_all_hydrographs_csv_header_comments(
 
     assert "Tc: kirpich" in comment_text
     assert "Ia = 0.20 S" in comment_text
+
+
+def test_csv_professional_use_statement(scenario: Scenario, run_result: RunResult) -> None:
+    """CSV export includes the professional-use statement in header comments."""
+    # Test all three CSV export functions
+    csv_formats = [
+        peak_flows_summary_csv(run_result, scenario),
+        hydrograph_csv(run_result, "c1", 2.0, scenario),
+        all_hydrographs_csv(run_result, scenario),
+    ]
+
+    expected_statement = (
+        "QDrainage is a calculation aid, not a design authority. "
+        "All results must be reviewed and verified by a qualified engineer "
+        "against the applicable local drainage standard."
+    )
+
+    for csv_text in csv_formats:
+        comment_lines = [line for line in csv_text.split("\n") if line.startswith("#")]
+        comment_text = "\n".join(comment_lines)
+        assert expected_statement in comment_text, (
+            f"Professional-use statement not found in CSV header comments"
+        )

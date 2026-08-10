@@ -44,6 +44,17 @@ class QDrainageAboutDialog(QDialog):
         lookup_text.setWordWrap(True)
         layout.addWidget(lookup_text)
 
+        professional_statement = QLabel(
+            self.tr(
+                "QDrainage is a calculation aid, not a design authority. "
+                "All results must be reviewed and verified by a qualified "
+                "engineer against the applicable local drainage standard."
+            ),
+            self,
+        )
+        professional_statement.setWordWrap(True)
+        layout.addWidget(professional_statement)
+
         close_button = QPushButton(self.tr("Close"), self)
         close_button.clicked.connect(self.accept)
         layout.addWidget(close_button)

@@ -216,15 +216,23 @@ def primary_return_period_yr(run_result: RunResult) -> Optional[float]:
 
 
 def assumptions_block_lines(scenario: Scenario) -> Tuple[str, ...]:
-    """The report's assumptions block.
+    """The report's assumptions block and professional-use footer.
 
-    Exactly :meth:`~qdrainage.hydrology.scenario.Scenario.describe`'s lines
-    -- this module does not write a second summary of a scenario's
-    assumptions (see the module docstring). Untranslated, matching
+    Includes :meth:`~qdrainage.hydrology.scenario.Scenario.describe`'s lines
+    followed by the professional-use statement. This module does not write a
+    second summary of a scenario's assumptions (see the module docstring).
+    All text is untranslated, matching
     :func:`~qdrainage.io.csv_export.peak_flows_summary_csv`'s identical
     choice for the same data.
     """
-    return scenario.describe()
+    lines = list(scenario.describe())
+    lines.append("")
+    lines.append(
+        "QDrainage is a calculation aid, not a design authority. "
+        "All results must be reviewed and verified by a qualified engineer "
+        "against the applicable local drainage standard."
+    )
+    return tuple(lines)
 
 
 @dataclass(frozen=True)

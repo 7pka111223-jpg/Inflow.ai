@@ -185,9 +185,19 @@ def test_primary_return_period_is_the_largest(scs_run):
 # ---------------------------------------------------------------------------
 
 
-def test_assumptions_block_lines_equals_scenario_describe(scs_run):
+def test_assumptions_block_lines_includes_scenario_describe_and_statement(scs_run):
     _model, run_result = scs_run
-    assert report.assumptions_block_lines(run_result.scenario) == run_result.scenario.describe()
+    lines = report.assumptions_block_lines(run_result.scenario)
+    scenario_lines = run_result.scenario.describe()
+
+    # The assumptions block includes scenario.describe() plus the professional-use
+    # statement at the end (with an empty line separator).
+    assert lines[: len(scenario_lines)] == scenario_lines
+    assert lines[len(scenario_lines)] == ""  # Empty line separator
+    assert (
+        "QDrainage is a calculation aid, not a design authority"
+        in lines[len(scenario_lines) + 1]
+    )
 
 
 def test_assumptions_block_leads_with_method(scs_run):

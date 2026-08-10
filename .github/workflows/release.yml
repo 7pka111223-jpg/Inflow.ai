@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      - name: Verify version matches tag
+        run: |
+          python3 << 'VERIFY_EOF'
+          import configparser
+          import sys
+          import os
+
+          tag = "${{ github.ref }}"
+          tag_name = tag.replace("refs/tags/", "")
+          tag_version = tag_name.lstrip('v')
+
+          # Read metadata.txt and extract [general] section
+          with open('qdrainage/metadata.txt', 'r') as f:
+              lines = f.readlines()
+
+          config_lines = []
+          in_general = False
+          for line in lines:
+              if line.startswith('[general]'):
+                  in_general = True
+                  config_lines.append(line)
+              elif in_general:
+                  if line.startswith('['):
+                      break
+                  if line.strip() == '' or line.strip().startswith('##'):
+                      break
+                  config_lines.append(line)
+
+          config = configparser.ConfigParser()
+          config.read_string(''.join(config_lines))
+          metadata_version = config.get('general', 'version')
+
+          print(f"Tag: {tag_name}")
+          print(f"Tag version (stripped): {tag_version}")
+          print(f"Metadata version: {metadata_version}")
+
+          if tag_version != metadata_version:
+              print(f"ERROR: Version mismatch! Tag {tag_name} does not match metadata.txt version {metadata_version}")
+              sys.exit(1)
+
+          print("✓ Version check passed")
+          VERIFY_EOF
+
+      - name: Build plugin ZIP
+        run: |
+          python3 << 'BUILD_EOF'
+          import os
+          import zipfile
+          import shutil
+          from pathlib import Path
+
+          # Read version from metadata
+          import configparser
+          with open('qdrainage/metadata.txt', 'r') as f:
+              lines = f.readlines()
+
+          config_lines = []
+          in_general = False
+          for line in lines:
+              if line.startswith('[general]'):
+                  in_general = True
+                  config_lines.append(line)
+              elif in_general:
+                  if line.startswith('['):
+                      break
+                  if line.strip() == '' or line.strip().startswith('##'):
+                      break
+                  config_lines.append(line)
+
+          config = configparser.ConfigParser()
+          config.read_string(''.join(config_lines))
+          version = config.get('general', 'version')
+
+          # Create temporary build directory
+          build_dir = '.release_build'
+          if os.path.exists(build_dir):
+              shutil.rmtree(build_dir)
+          os.makedirs(build_dir)
+
+          # Copy qdrainage/ directory, excluding __pycache__
+          def copy_tree(src, dst):
+              """Recursively copy tree excluding __pycache__."""
+              os.makedirs(dst, exist_ok=True)
+              for item in os.listdir(src):
+                  src_path = os.path.join(src, item)
+                  dst_path = os.path.join(dst, item)
+
+                  if item == '__pycache__':
+                      continue
+
+                  if os.path.isdir(src_path):
+                      copy_tree(src_path, dst_path)
+                  else:
+                      shutil.copy2(src_path, dst_path)
+
+          copy_tree('qdrainage', os.path.join(build_dir, 'qdrainage'))
+
+          # Create ZIP file
+          zip_name = f'qdrainage-{version}.zip'
+          print(f"Creating {zip_name}...")
+
+          with zipfile.ZipFile(zip_name, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for root, dirs, files in os.walk(os.path.join(build_dir, 'qdrainage')):
+                  for file in files:
+                      file_path = os.path.join(root, file)
+                      arcname = os.path.relpath(file_path, build_dir)
+                      zf.write(file_path, arcname)
+
+          print(f"✓ ZIP file created: {zip_name}")
+          print(f"  Size: {os.path.getsize(zip_name)} bytes")
+
+          # Verify ZIP structure
+          with zipfile.ZipFile(zip_name, 'r') as zf:
+              files = zf.namelist()
+              if not any('metadata.txt' in f for f in files):
+                  raise RuntimeError("ZIP missing metadata.txt")
+              if not any('resources/lookup' in f for f in files):
+                  raise RuntimeError("ZIP missing resources/lookup")
+              if not any('resources/example' in f for f in files):
+                  raise RuntimeError("ZIP missing resources/example")
+
+          print("✓ ZIP structure verified")
+
+          # Clean up build directory
+          shutil.rmtree(build_dir)
+          BUILD_EOF
+
+      - name: Create GitHub Release and attach ZIP
+        uses: softprops/action-gh-release@v1
+        with:
+          files: qdrainage-*.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

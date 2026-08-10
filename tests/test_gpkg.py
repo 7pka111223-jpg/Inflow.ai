@@ -433,6 +433,50 @@ def test_write_and_read_back_a_control(model):
     assert control["depth_area_table"] == ((0.0, 50.0), (1.0, 200.0))
 
 
+def test_bioretention_is_a_valid_control_type(model):
+    # Task 6.1's type enum: pond, tank, swale, permeable pavement, soakaway,
+    # bioretention -- bioretention has no CHECK constraint tying it to a
+    # fixed set, but it must still round-trip like every other value.
+    model.write_control("SW-01", "Rain garden", ControlType.BIORETENTION, point=(0.0, 0.0))
+    control = model.read_control("SW-01")
+    assert control["control_type"] == ControlType.BIORETENTION
+
+
+def test_list_control_ids(model):
+    model.write_control("SW-01", "Pond 1", ControlType.POND, point=(0.0, 0.0))
+    model.write_control("SW-02", "Tank 1", ControlType.TANK, point=(10.0, 10.0))
+    assert model.list_control_ids() == ("SW-01", "SW-02")
+
+
+def test_list_connection_ids_and_catchment_ids_feeding_control(model):
+    model.write_catchment(_make_catchment("C-01"), (_square_ring(),))
+    model.write_catchment(_make_catchment("C-02"), (_square_ring(),))
+    model.write_control("SW-01", "Pond 1", ControlType.POND, point=(600.0, 600.0))
+    model.write_control("SW-02", "Pond 2", ControlType.POND, point=(700.0, 700.0))
+
+    model.write_connection(
+        "CX-01",
+        [(0.0, 0.0), (600.0, 600.0)],
+        ConnectionEndpointType.CATCHMENT,
+        "C-01",
+        ConnectionEndpointType.CONTROL,
+        "SW-01",
+    )
+    model.write_connection(
+        "CX-02",
+        [(200.0, 200.0), (600.0, 600.0)],
+        ConnectionEndpointType.CATCHMENT,
+        "C-02",
+        ConnectionEndpointType.CONTROL,
+        "SW-01",
+    )
+
+    assert model.list_connection_ids() == ("CX-01", "CX-02")
+    assert model.catchment_ids_feeding_control("SW-01") == ("C-01", "C-02")
+    assert model.catchment_ids_feeding_control("SW-02") == ()
+    assert model.catchment_ids_feeding_control("does-not-exist") == ()
+
+
 # ---------------------------------------------------------------------------
 # scenarios: to_dict()/from_dict() round trip + stored fingerprint
 # ---------------------------------------------------------------------------

@@ -165,6 +165,23 @@ class ResultsTabsWidget(QWidget):
         run_ids.reverse()  # most-recently-saved first, as the combo shows it
         self._run_ids = run_ids
         self._refresh_combo(select_run_id=run_ids[0] if run_ids else None)
+        # The Controls tab (task 6.1) needs the model directly, not just the
+        # selected run -- connectivity (sw_controls/connections) lives in
+        # the model and can change independently of which run is selected.
+        self._controls_tab.set_model(model)
+
+    def set_controls_model(self, model: Optional[ModelGeoPackage]) -> None:
+        """Refresh the Controls tab's view of connectivity without touching
+        the run selector.
+
+        Call this whenever a control is placed or a catchment is linked --
+        that changes what the Controls tab can compute even though it does
+        not change which runs exist. :meth:`set_model` already calls this
+        as part of a full model switch; this is the lighter-weight path for
+        "the same model, but its controls/connections changed".
+        """
+        self._model = model
+        self._controls_tab.set_model(model)
 
     def add_run(self, run_result: RunResult) -> None:
         """Register a newly completed run and select it.

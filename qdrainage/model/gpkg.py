@@ -292,6 +292,7 @@ class ControlType(str, Enum):
     SOAKAWAY = "soakaway"
     TANK = "tank"
     PERMEABLE_PAVEMENT = "permeable_pavement"
+    BIORETENTION = "bioretention"
     OTHER = "other"
 
 
@@ -1722,6 +1723,46 @@ class ModelGeoPackage:
             "control_type": ControlType(row[3]),
             "depth_area_table": tuple(tuple(pair) for pair in json.loads(row[4])),
         }
+
+    def list_control_ids(self) -> Tuple[str, ...]:
+        """All stormwater control ids, insertion order.
+
+        Mirrors :meth:`list_catchment_ids` -- task 6.1's Controls tab uses
+        this to enumerate every control in the model without tracking a
+        separate in-memory list.
+        """
+        rows = self._conn.execute("SELECT id FROM sw_controls ORDER BY rowid").fetchall()
+        return tuple(row[0] for row in rows)
+
+    def list_connection_ids(self) -> Tuple[str, ...]:
+        """All connection ids, insertion order."""
+        rows = self._conn.execute("SELECT id FROM connections ORDER BY rowid").fetchall()
+        return tuple(row[0] for row in rows)
+
+    def catchment_ids_feeding_control(self, control_id: str) -> Tuple[str, ...]:
+        """Catchments connected to one control as an inflow.
+
+        Only edges shaped ``catchment -> control`` count -- a control
+        connected *from* another control (not modelled in v1; the schema
+        does not forbid it) is not a catchment and contributes nothing to
+        :func:`qdrainage.model.control_inflow.control_inflow_hydrograph`.
+
+        Args:
+            control_id: The control's id.
+
+        Returns:
+            Catchment ids, in the order their ``connections`` rows were
+            inserted. Empty when nothing is connected yet.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT from_id FROM connections
+            WHERE to_type = ? AND to_id = ? AND from_type = ?
+            ORDER BY rowid
+            """,
+            (ConnectionEndpointType.CONTROL, control_id, ConnectionEndpointType.CATCHMENT),
+        ).fetchall()
+        return tuple(row[0] for row in rows)
 
     # -- idf curves / storm profiles (generic JSON payload) --------------
 

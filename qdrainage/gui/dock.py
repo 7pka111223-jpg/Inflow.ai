@@ -176,8 +176,10 @@ reporting contract for exactly what was and was not verified.
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import os
+import sqlite3
 import uuid
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -206,10 +208,13 @@ from qgis.PyQt.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -219,7 +224,13 @@ from ..hydrology.errors import InsufficientDataError
 from ..hydrology.losses import CN_MAX, CN_MIN
 from ..hydrology.results import RunResult
 from ..hydrology.tc import DEFAULT_MIN_TC_MINUTES, TcMethod, time_of_concentration
-from ..model.gpkg import ModelError, ModelGeoPackage, SchemaVersionError
+from ..model.gpkg import (
+    ConnectionEndpointType,
+    ControlType,
+    ModelError,
+    ModelGeoPackage,
+    SchemaVersionError,
+)
 from ..provider.common import require_projected_crs
 from ..terrain import (
     DEFAULT_SNAP_RADIUS_CELLS,
@@ -321,6 +332,18 @@ class QDrainageDock(QDockWidget):
         self._results_tabs: Optional[ResultsTabsWidget] = None
         self._last_added_run_id: Optional[str] = None
 
+        # Stormwater controls (task 6.1): point placement (reuses
+        # PourPointTool -- placing a control is exactly "pick one point on
+        # the canvas", the same interaction pour-point delineation already
+        # has a tool for) plus catchment-to-control linking via the
+        # `connections` table. Controls do not gate the seven-step
+        # workflow -- see qdrainage.hydrology.storage's module docstring
+        # and qdrainage.gui.results.controls_tab: v1 reports inflow only,
+        # never attenuation, so there is no "complete" state to reach.
+        self._control_tool: Optional[PourPointTool] = None
+        self._control_tool_previous_tool = None
+        self._picked_control_point: Optional[Tuple[float, float]] = None
+
         # Literal, self.tr()-wrapped display strings -- see the module
         # docstring on why qdrainage.gui.workflow itself never picks
         # translated text.
@@ -381,6 +404,7 @@ class QDrainageDock(QDockWidget):
         layout.addWidget(self._build_lookup_group())
         layout.addWidget(self._build_rainfall_group())
         layout.addWidget(self._build_run_group())
+        layout.addWidget(self._build_controls_group())
         layout.addWidget(self._build_results_group())
         layout.addStretch(1)
 
@@ -815,6 +839,124 @@ class QDrainageDock(QDockWidget):
         self._run_panel.set_message_bar(self.iface.messageBar())
         return self._run_panel
 
+    def _build_controls_group(self) -> QGroupBox:
+        """Stormwater control placement, depth-area table and linking (task 6.1).
+
+        Scope fence: this group only places a control point, records its
+        type (stored on ``sw_controls.control_type``, not driving any
+        geometry -- see :mod:`qdrainage.hydrology.storage`'s module
+        docstring) and an optional user-supplied depth-area table, and
+        links catchments to it as ``connections`` rows. No routing, no
+        outlet hydraulics and no critical-duration sweep happen here or
+        anywhere in v1 -- the Controls results tab
+        (:mod:`qdrainage.gui.results.controls_tab`) says "inflow only --
+        no attenuation modelled" on every screen it draws, and this group
+        does not compute anything itself.
+        """
+        group = QGroupBox(self.tr("Stormwater Controls"), self)
+        layout = QVBoxLayout(group)
+
+        note = QLabel(
+            self.tr(
+                "Place a control, optionally give it a depth-area table, "
+                "then link the catchments that drain to it below. The "
+                "Controls results tab reports their summed inflow and a "
+                "preliminary TR-55 Section 6 storage estimate -- v1 does "
+                "not route flow through a control, so every number is "
+                "inflow only."
+            ),
+            group,
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        name_row = QHBoxLayout()
+        name_row.addWidget(QLabel(self.tr("Name:"), group))
+        self._control_name_edit = QLineEdit(group)
+        name_row.addWidget(self._control_name_edit)
+        layout.addLayout(name_row)
+
+        type_row = QHBoxLayout()
+        type_row.addWidget(QLabel(self.tr("Type:"), group))
+        self._control_type_combo = QComboBox(group)
+        for control_type, label in self._control_type_labels().items():
+            self._control_type_combo.addItem(label, control_type)
+        type_row.addWidget(self._control_type_combo)
+        layout.addLayout(type_row)
+
+        layout.addWidget(
+            QLabel(self.tr("Depth-area table (optional; depth m, area m2):"), group)
+        )
+        self._depth_area_table = QTableWidget(0, 2, group)
+        self._depth_area_table.setHorizontalHeaderLabels(
+            [self.tr("Depth (m)"), self.tr("Area (m2)")]
+        )
+        self._depth_area_table.setMaximumHeight(120)
+        layout.addWidget(self._depth_area_table)
+
+        table_buttons = QHBoxLayout()
+        add_row_button = QPushButton(self.tr("Add Row"), group)
+        add_row_button.clicked.connect(self._on_add_depth_area_row_clicked)
+        table_buttons.addWidget(add_row_button)
+        remove_row_button = QPushButton(self.tr("Remove Row"), group)
+        remove_row_button.clicked.connect(self._on_remove_depth_area_row_clicked)
+        table_buttons.addWidget(remove_row_button)
+        import_button = QPushButton(self.tr("Import CSV..."), group)
+        import_button.setToolTip(
+            self.tr(
+                "Two columns: depth (m), area (m2). A non-numeric header "
+                "row is detected and skipped."
+            )
+        )
+        import_button.clicked.connect(self._on_import_depth_area_csv_clicked)
+        table_buttons.addWidget(import_button)
+        layout.addLayout(table_buttons)
+
+        self._place_control_button = QPushButton(self.tr("Place Control"), group)
+        self._place_control_button.setCheckable(True)
+        self._place_control_button.setToolTip(
+            self.tr("Activate, then click on the canvas to set the control's location.")
+        )
+        self._place_control_button.toggled.connect(self._on_place_control_button_toggled)
+        layout.addWidget(self._place_control_button)
+
+        self._control_point_label = QLabel(self.tr("No location picked yet."), group)
+        layout.addWidget(self._control_point_label)
+
+        save_control_button = QPushButton(self.tr("Save Control"), group)
+        save_control_button.clicked.connect(self._on_save_control_clicked)
+        layout.addWidget(save_control_button)
+
+        self._controls_list = QListWidget(group)
+        self._controls_list.setSelectionMode(QAbstractItemView.NoSelection)
+        self._controls_list.setMaximumHeight(100)
+        layout.addWidget(self._controls_list)
+
+        link_row = QHBoxLayout()
+        link_row.addWidget(QLabel(self.tr("Catchment:"), group))
+        self._link_catchment_combo = QComboBox(group)
+        link_row.addWidget(self._link_catchment_combo)
+        link_row.addWidget(QLabel(self.tr("Control:"), group))
+        self._link_control_combo = QComboBox(group)
+        link_row.addWidget(self._link_control_combo)
+        layout.addLayout(link_row)
+
+        link_button = QPushButton(self.tr("Link Catchment to Control"), group)
+        link_button.setToolTip(
+            self.tr(
+                "Adds a connections row so this catchment's hydrograph is "
+                "included in the control's summed inflow."
+            )
+        )
+        link_button.clicked.connect(self._on_link_catchment_clicked)
+        layout.addWidget(link_button)
+
+        self._controls_status_label = QLabel(self.tr("No model open."), group)
+        self._controls_status_label.setWordWrap(True)
+        layout.addWidget(self._controls_status_label)
+
+        return group
+
     def _build_results_group(self) -> QGroupBox:
         """Build the results tabs (task 5.4): Summary, Hydrographs, Controls
         plus the scenario/run selector. See the module docstring's "Results
@@ -908,6 +1050,7 @@ class QDrainageDock(QDockWidget):
         self._refresh_lookup_layers_combo()
         self._refresh_manual_catchment_combo()
         self._refresh_lookup_status()
+        self._refresh_controls()
         if self._rainfall_panel is not None:
             self._rainfall_panel.set_model(self._model)
         if self._run_panel is not None:
@@ -948,6 +1091,311 @@ class QDrainageDock(QDockWidget):
             self._model_path_label.setText(self.tr("No model open."))
         else:
             self._model_path_label.setText(self.tr("Model: {0}").format(self._model_path))
+
+    # ------------------------------------------------------------------
+    # Stormwater controls: placement, depth-area table, linking (task 6.1)
+    # ------------------------------------------------------------------
+
+    def _control_type_labels(self) -> Dict[ControlType, str]:
+        return {
+            ControlType.POND: self.tr("Pond"),
+            ControlType.TANK: self.tr("Tank"),
+            ControlType.SWALE: self.tr("Swale"),
+            ControlType.PERMEABLE_PAVEMENT: self.tr("Permeable pavement"),
+            ControlType.SOAKAWAY: self.tr("Soakaway"),
+            ControlType.BIORETENTION: self.tr("Bioretention"),
+            ControlType.OTHER: self.tr("Other"),
+        }
+
+    def _on_add_depth_area_row_clicked(self) -> None:
+        row = self._depth_area_table.rowCount()
+        self._depth_area_table.insertRow(row)
+        self._depth_area_table.setItem(row, 0, QTableWidgetItem("0.0"))
+        self._depth_area_table.setItem(row, 1, QTableWidgetItem("0.0"))
+
+    def _on_remove_depth_area_row_clicked(self) -> None:
+        row = self._depth_area_table.currentRow()
+        if row >= 0:
+            self._depth_area_table.removeRow(row)
+
+    def _on_import_depth_area_csv_clicked(self) -> None:
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            self.tr("Import Depth-Area Table"),
+            "",
+            self.tr("CSV files (*.csv);;All files (*)"),
+        )
+        if not path:
+            return
+        try:
+            rows = self._read_depth_area_csv(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self,
+                self.tr("Import Depth-Area Table"),
+                self.tr("Could not read '{0}': {1}").format(path, exc),
+            )
+            return
+        self._depth_area_table.setRowCount(0)
+        for depth, area in rows:
+            row = self._depth_area_table.rowCount()
+            self._depth_area_table.insertRow(row)
+            self._depth_area_table.setItem(row, 0, QTableWidgetItem(repr(depth)))
+            self._depth_area_table.setItem(row, 1, QTableWidgetItem(repr(area)))
+
+    @staticmethod
+    def _read_depth_area_csv(path: str) -> List[Tuple[float, float]]:
+        """Two columns, ``depth_m, area_m2``; a non-numeric header row is
+        detected and skipped -- same convention as
+        :func:`qdrainage.hydrology.storms.profile_from_csv`, reimplemented
+        here in plain ``csv``/standard library since this module cannot
+        import :mod:`qdrainage.hydrology` types into a GUI-only helper
+        without pulling in a dependency this small file does not otherwise
+        need."""
+        with open(path, "r", newline="", encoding="utf-8") as handle:
+            reader = csv.reader(handle)
+            rows = [row for row in reader if row and any(cell.strip() for cell in row)]
+        if not rows:
+            raise ValueError("no data rows")
+        first_cell = rows[0][0].strip()
+        try:
+            float(first_cell)
+        except ValueError:
+            rows = rows[1:]
+        if not rows:
+            raise ValueError("no data rows after the header")
+        result: List[Tuple[float, float]] = []
+        for row in rows:
+            if len(row) < 2:
+                raise ValueError("row {0!r} needs two columns".format(row))
+            result.append((float(row[0]), float(row[1])))
+        return result
+
+    def _read_depth_area_table_widget(self) -> List[Tuple[float, float]]:
+        rows: List[Tuple[float, float]] = []
+        for row in range(self._depth_area_table.rowCount()):
+            depth_item = self._depth_area_table.item(row, 0)
+            area_item = self._depth_area_table.item(row, 1)
+            depth_text = depth_item.text().strip() if depth_item is not None else ""
+            area_text = area_item.text().strip() if area_item is not None else ""
+            if not depth_text and not area_text:
+                continue
+            try:
+                rows.append((float(depth_text), float(area_text)))
+            except ValueError:
+                raise ValueError(
+                    self.tr("row {0} is not two numbers").format(row + 1)
+                )
+        return rows
+
+    def _on_place_control_button_toggled(self, checked: bool) -> None:
+        if checked:
+            self._activate_control_tool()
+        else:
+            self._deactivate_control_tool()
+
+    def _activate_control_tool(self) -> None:
+        if self._model is None:
+            QMessageBox.warning(
+                self, self.tr("Place Control"), self.tr("Create or open a model first.")
+            )
+            self._place_control_button.setChecked(False)
+            return
+        canvas = self.iface.mapCanvas()
+        if self._control_tool is None:
+            self._control_tool = PourPointTool(
+                canvas,
+                on_picked=self._on_control_point_picked,
+                on_deactivated=self._on_control_tool_deactivated,
+            )
+        if canvas.mapTool() is not self._control_tool:
+            self._control_tool_previous_tool = canvas.mapTool()
+            canvas.setMapTool(self._control_tool)
+
+    def _deactivate_control_tool(self) -> None:
+        if self._control_tool is None:
+            return
+        canvas = self.iface.mapCanvas()
+        if canvas.mapTool() is self._control_tool:
+            if self._control_tool_previous_tool is not None:
+                canvas.setMapTool(self._control_tool_previous_tool)
+            else:
+                canvas.unsetMapTool(self._control_tool)
+        self._control_tool_previous_tool = None
+
+    def _on_control_tool_deactivated(self) -> None:
+        if self._place_control_button.isChecked():
+            self._place_control_button.setChecked(False)
+
+    def _on_control_point_picked(self, point: QgsPointXY) -> None:
+        (x, y) = self._to_model_crs([point])[0]
+        self._picked_control_point = (x, y)
+        self._control_point_label.setText(
+            self.tr("Location: {0:.2f}, {1:.2f}").format(x, y)
+        )
+
+    def _on_save_control_clicked(self) -> None:
+        if self._model is None:
+            QMessageBox.warning(
+                self, self.tr("Save Control"), self.tr("Create or open a model first.")
+            )
+            return
+        if self._picked_control_point is None:
+            QMessageBox.warning(
+                self,
+                self.tr("Save Control"),
+                self.tr("Activate 'Place Control' and click the canvas first."),
+            )
+            return
+        try:
+            depth_area_table = self._read_depth_area_table_widget()
+        except ValueError as exc:
+            QMessageBox.warning(
+                self, self.tr("Save Control"), self.tr("Depth-area table: {0}").format(exc)
+            )
+            return
+
+        name = self._control_name_edit.text().strip()
+        if not name:
+            name = self.tr("Control {0}").format(len(self._model.list_control_ids()) + 1)
+        control_type = self._control_type_combo.currentData()
+
+        control_id = str(uuid.uuid4())
+        self._model.write_control(
+            control_id, name, control_type, self._picked_control_point, depth_area_table
+        )
+
+        self._control_name_edit.clear()
+        self._picked_control_point = None
+        self._control_point_label.setText(self.tr("No location picked yet."))
+        self._depth_area_table.setRowCount(0)
+        self._refresh_controls()
+
+    def _on_link_catchment_clicked(self) -> None:
+        if self._model is None:
+            QMessageBox.warning(
+                self,
+                self.tr("Link Catchment to Control"),
+                self.tr("Create or open a model first."),
+            )
+            return
+        catchment_id = self._link_catchment_combo.currentData()
+        control_id = self._link_control_combo.currentData()
+        if not catchment_id or not control_id:
+            QMessageBox.warning(
+                self,
+                self.tr("Link Catchment to Control"),
+                self.tr("Draw or delineate at least one catchment and save at least one "
+                        "control first."),
+            )
+            return
+        try:
+            catchment, _rings = self._model.read_catchment(catchment_id)
+            control = self._model.read_control(control_id)
+        except KeyError:
+            QMessageBox.warning(
+                self,
+                self.tr("Link Catchment to Control"),
+                self.tr(
+                    "The selected catchment or control no longer exists; refresh and "
+                    "try again."
+                ),
+            )
+            self._refresh_controls()
+            return
+
+        if catchment.outlet is not None:
+            from_point = (catchment.outlet.x, catchment.outlet.y)
+        elif catchment.centroid is not None:
+            from_point = (catchment.centroid.x, catchment.centroid.y)
+        else:
+            # Neither has been derived yet -- draw a degenerate (zero-length)
+            # line at the control rather than guessing a location; the
+            # connection itself (the connections row) is what the inflow
+            # summation reads, not this line's geometry.
+            from_point = control["point"]
+        line = [from_point, control["point"]]
+
+        connection_id = str(uuid.uuid4())
+        try:
+            self._model.write_connection(
+                connection_id,
+                line,
+                ConnectionEndpointType.CATCHMENT,
+                catchment_id,
+                ConnectionEndpointType.CONTROL,
+                control_id,
+            )
+        except sqlite3.IntegrityError as exc:
+            QMessageBox.warning(
+                self,
+                self.tr("Link Catchment to Control"),
+                self.tr("Could not create the link: {0}").format(exc),
+            )
+            return
+
+        self._controls_status_label.setText(
+            self.tr("Linked '{0}' to '{1}'.").format(catchment.name, control["name"])
+        )
+        self._refresh_controls()
+
+    def _refresh_controls(self) -> None:
+        self._controls_list.clear()
+        current_control_id = self._link_control_combo.currentData()
+        current_catchment_id = self._link_catchment_combo.currentData()
+        self._link_control_combo.clear()
+        self._link_catchment_combo.clear()
+
+        if self._model is None:
+            self._controls_status_label.setText(self.tr("No model open."))
+            return
+
+        labels = self._control_type_labels()
+        try:
+            control_ids = self._model.list_control_ids()
+        except Exception:  # noqa: BLE001 - defensive, never crash the dock
+            control_ids = ()
+        for control_id in control_ids:
+            try:
+                control = self._model.read_control(control_id)
+            except Exception:  # noqa: BLE001 - defensive, never crash the dock
+                continue
+            type_label = labels.get(control["control_type"], control["control_type"].value)
+            self._controls_list.addItem(
+                self.tr("{0} ({1})").format(control["name"], type_label)
+            )
+            self._link_control_combo.addItem(control["name"], control_id)
+
+        try:
+            catchment_ids = self._model.list_catchment_ids()
+        except Exception:  # noqa: BLE001 - defensive, never crash the dock
+            catchment_ids = ()
+        for catchment_id in catchment_ids:
+            try:
+                catchment, _rings = self._model.read_catchment(catchment_id)
+            except Exception:  # noqa: BLE001 - defensive, never crash the dock
+                continue
+            self._link_catchment_combo.addItem(catchment.name, catchment_id)
+
+        # Best-effort: keep the two link combos on the same selection they
+        # had before the refresh, if it is still on offer.
+        self._reselect_combo_data(self._link_control_combo, current_control_id)
+        self._reselect_combo_data(self._link_catchment_combo, current_catchment_id)
+
+        self._controls_status_label.setText(
+            self.tr("{0} control(s).").format(len(control_ids))
+        )
+
+        if self._results_tabs is not None:
+            self._results_tabs.set_controls_model(self._model)
+
+    @staticmethod
+    def _reselect_combo_data(combo: QComboBox, data) -> None:
+        if data is None:
+            return
+        index = combo.findData(data)
+        if index >= 0:
+            combo.setCurrentIndex(index)
 
     # ------------------------------------------------------------------
     # Model lifecycle

@@ -80,7 +80,7 @@ import struct
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..hydrology.catchment import Catchment, Point2D
-from ..hydrology.results import HydrographRow
+from ..hydrology.results import HydrographRow, RunResult
 from ..hydrology.scenario import Scenario
 from ..hydrology.tc import TcMethod
 
@@ -112,6 +112,13 @@ __all__ = [
     # main entry point
     "ModelGeoPackage",
 ]
+
+# ---------------------------------------------------------------------------
+# Task 5.2 note on ATTRIBUTE_TABLES above: no schema change was needed for
+# run persistence -- scenarios/runs/hydrographs (schema 4) already carry
+# every column task 5.2's atomic write needs. See
+# ModelGeoPackage.persist_run's docstring below for the versioned,
+# never-overwritten, transactional write path.
 
 
 # ---------------------------------------------------------------------------
@@ -1696,6 +1703,24 @@ class ModelGeoPackage:
         attribute table -- ``to_dict()``/``from_dict()`` remain the one
         format that round-trips a :class:`Scenario`, per the module's
         boundary rules.
+
+        Always inserts a new row, even if a scenario with the same
+        fingerprint already exists -- deduplication is a decision
+        :meth:`persist_run` makes, not this low-level write. Use
+        :meth:`find_scenario_id_by_fingerprint` first if that matters to the
+        caller.
+
+        Raises:
+            sqlite3.IntegrityError: If ``scenario.id`` already exists.
+        """
+        self._insert_scenario_row(scenario)
+        self._conn.commit()
+
+    def _insert_scenario_row(self, scenario: Scenario) -> None:
+        """``INSERT`` one scenario row without committing.
+
+        Shared by :meth:`write_scenario` (commits immediately) and
+        :meth:`persist_run` (commits as part of one larger transaction).
         """
         data = scenario.to_dict()
         fingerprint = scenario.fingerprint()
@@ -1732,7 +1757,29 @@ class ModelGeoPackage:
                 fingerprint,
             ),
         )
-        self._conn.commit()
+
+    def find_scenario_id_by_fingerprint(self, fingerprint: str) -> Optional[str]:
+        """Look up a stored scenario by its fingerprint.
+
+        The fingerprint is process-stable (see
+        :meth:`~qdrainage.hydrology.scenario.Scenario.fingerprint`), so this
+        is what lets :meth:`persist_run` recognise "the same assumptions as
+        an earlier run" across sessions, not just within one.
+
+        Args:
+            fingerprint: A fingerprint as :meth:`Scenario.fingerprint`
+                produces.
+
+        Returns:
+            The ``id`` of the first-inserted scenario row with this
+            fingerprint (insertion order, via ``rowid``), or ``None`` if no
+            stored scenario matches.
+        """
+        row = self._conn.execute(
+            "SELECT id FROM scenarios WHERE fingerprint = ? ORDER BY rowid LIMIT 1",
+            (fingerprint,),
+        ).fetchone()
+        return row[0] if row is not None else None
 
     def read_scenario(self, scenario_id: str) -> Tuple[Scenario, str]:
         """Read back one scenario.
@@ -1797,9 +1844,27 @@ class ModelGeoPackage:
     ) -> None:
         """Insert one run header.
 
+        Runs are versioned and never overwritten (see :meth:`persist_run`'s
+        docstring): this always inserts a new row and never updates an
+        existing one.
+
         Raises:
-            sqlite3.IntegrityError: If ``scenario_id`` does not exist.
+            sqlite3.IntegrityError: If ``scenario_id`` does not exist, or
+                ``run_id`` already exists.
         """
+        self._insert_run_row(run_id, scenario_id, created_at, return_periods_yr, idf_name, warnings)
+        self._conn.commit()
+
+    def _insert_run_row(
+        self,
+        run_id: str,
+        scenario_id: str,
+        created_at: str,
+        return_periods_yr: Sequence[float],
+        idf_name: str,
+        warnings: Sequence[str],
+    ) -> None:
+        """``INSERT`` one run header without committing. See :meth:`write_run`."""
         self._conn.execute(
             """
             INSERT INTO runs (id, scenario_id, created_at, return_periods_json, idf_name, warnings_json)
@@ -1814,7 +1879,6 @@ class ModelGeoPackage:
                 json.dumps(list(warnings)),
             ),
         )
-        self._conn.commit()
 
     def read_run(self, run_id: str) -> Dict[str, Any]:
         """Raises: KeyError -- if no run has this id."""
@@ -1836,8 +1900,22 @@ class ModelGeoPackage:
     def write_hydrograph_rows(self, rows: Sequence[HydrographRow]) -> None:
         """Insert long-format hydrograph ordinates.
 
+        A single ``executemany`` -- a run's hydrographs are thousands of
+        rows (catchments x return periods x timesteps), so this is never a
+        row-by-row loop of individual ``INSERT`` statements.
+
         Raises:
-            sqlite3.IntegrityError: If a row's ``run_id`` does not exist.
+            sqlite3.IntegrityError: If a row's ``run_id`` does not exist, or
+                a ``(run_id, catchment_id, return_period_yr, t_seconds)``
+                tuple is already present (the table's ``UNIQUE`` constraint).
+        """
+        self._insert_hydrograph_rows(rows)
+        self._conn.commit()
+
+    def _insert_hydrograph_rows(self, rows: Sequence[HydrographRow]) -> None:
+        """``executemany`` insert of hydrograph rows without committing.
+
+        See :meth:`write_hydrograph_rows`.
         """
         self._conn.executemany(
             """
@@ -1849,7 +1927,93 @@ class ModelGeoPackage:
                 for row in rows
             ],
         )
-        self._conn.commit()
+
+    # -- run persistence: versioned, atomic, deduplicated (task 5.2) -----
+
+    def persist_run(self, result: RunResult) -> str:
+        """Persist one already-computed run as a single atomic transaction.
+
+        This is the write half of task 5.2's run orchestration -- the
+        compute half is :func:`qdrainage.hydrology.results.run_scenario`,
+        which is pure and produces the :class:`RunResult` this method is
+        given; see :mod:`qdrainage.model.run_orchestration` for the module
+        that calls both in the right order and is what a Processing
+        algorithm or a dock action should call, rather than this method
+        directly, so cancellation during the (potentially long) compute
+        phase is handled before persistence ever starts.
+
+        Three things happen, all inside one SQL transaction (``BEGIN`` ...
+        ``COMMIT``/``ROLLBACK``, the same pattern
+        :func:`apply_migrations` uses):
+
+        1. **Scenario deduplication.** If a stored scenario already has
+           ``result.scenario``'s fingerprint (via
+           :meth:`find_scenario_id_by_fingerprint`), that row's id is reused
+           -- no duplicate scenario is written. Otherwise
+           ``result.scenario`` is inserted as a new row and its own id is
+           used. Two runs built from a :class:`Scenario` that differs in
+           even one fingerprinted field always get distinct scenario rows;
+           two runs built from field-for-field identical scenarios (however
+           they were constructed, in this session or a past one) always
+           share one.
+        2. **The run row.** Always a plain ``INSERT`` -- runs are versioned
+           and never overwritten, so re-running (even with the exact same
+           scenario) always adds a new, independent ``runs`` row and leaves
+           every earlier run's row, and its hydrographs, untouched.
+        3. **Hydrograph rows.** ``result.hydrograph_rows``, batched via
+           :meth:`_insert_hydrograph_rows`.
+
+        If anything raises -- an integrity error, a caller-injected fault, a
+        cancellation the caller detected right at this boundary and
+        surfaced as an exception -- the whole transaction is rolled back
+        before the exception propagates: no scenario row (not even a
+        deduplicated pre-existing one is *touched*, since dedup never
+        writes), no run row and no hydrograph rows are left behind. A
+        cancelled run is exactly as if :meth:`persist_run` was never called.
+
+        Args:
+            result: A complete :class:`RunResult` from
+                :func:`~qdrainage.hydrology.results.run_scenario`.
+
+        Returns:
+            The ``scenarios.id`` actually used -- ``result.scenario.id`` for
+            a newly inserted scenario, or the id of the pre-existing row it
+            was deduplicated against.
+
+        Raises:
+            sqlite3.IntegrityError: If ``result.run_id`` already exists (a
+                run id collision -- see
+                :func:`~qdrainage.hydrology.results.new_run_id`) or a
+                hydrograph row violates the table's uniqueness constraint.
+                Rolled back before re-raising.
+        """
+        self._conn.execute("BEGIN")
+        try:
+            scenario_id = self._get_or_insert_scenario(result.scenario)
+            self._insert_run_row(
+                result.run_id,
+                scenario_id,
+                result.created_at_utc,
+                result.return_periods_yr,
+                result.idf_name,
+                result.warnings,
+            )
+            self._insert_hydrograph_rows(result.hydrograph_rows)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return scenario_id
+
+    def _get_or_insert_scenario(self, scenario: Scenario) -> str:
+        """Return an existing scenario's id by fingerprint, or insert
+        ``scenario`` and return its own id. No commit -- see
+        :meth:`persist_run`, the only caller."""
+        existing_id = self.find_scenario_id_by_fingerprint(scenario.fingerprint())
+        if existing_id is not None:
+            return existing_id
+        self._insert_scenario_row(scenario)
+        return scenario.id
 
     def read_hydrograph_rows(
         self, run_id: str, catchment_id: str, return_period_yr: float

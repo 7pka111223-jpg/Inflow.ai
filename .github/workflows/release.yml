@@ -8,6 +8,13 @@ on:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # The default GITHUB_TOKEN in this repository is read-only (confirmed
+    # from the `test` job's own log output: "Contents: read"). Creating a
+    # release and uploading an asset needs write access to contents, and
+    # without this block softprops/action-gh-release fails with a 403
+    # after the ZIP has already been built.
+    permissions:
+      contents: write
 
     steps:
       - uses: actions/checkout@v4
@@ -148,5 +155,28 @@ jobs:
         uses: softprops/action-gh-release@v1
         with:
           files: qdrainage-*.zip
+          # A friendly, tag-derived title rather than the bare tag name
+          # (the action's own default), so every release reads "QDrainage
+          # vX.Y.Z" without hardcoding one version's number into a
+          # workflow meant to run again for every future tag.
+          name: "QDrainage ${{ github.ref_name }}"
+          # metadata.txt currently declares experimental=True (see the
+          # scope fence on the task that built this workflow: it must not
+          # flip that to False). A release built from an experimental
+          # plugin is a GitHub pre-release by the same logic -- update
+          # this the same day someone flips that flag, not before.
+          prerelease: true
+          body: |
+            Experimental build of the QDrainage QGIS plugin (QGIS 3.40+).
+
+            This is a testing release, not a production one:
+            `qdrainage/metadata.txt` still declares `experimental=True`.
+            Known open items are tracked in `docs/pre-release-review.md`
+            and `docs/manual-verification.md`, including an unverified
+            SCS rainfall-distribution data file and a flow-arrow
+            orientation check that needs one visual confirmation in QGIS.
+
+            Install via QGIS &gt; Plugins &gt; Manage and Install Plugins &gt;
+            Install from ZIP.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

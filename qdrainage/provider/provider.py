@@ -24,6 +24,7 @@ from .flow_arrows import FlowArrowsAlgorithm
 from .flow_direction import D8FlowDirectionAlgorithm
 from .idf_import import ImportIDFCurveAlgorithm
 from .rational_peak import RationalPeakFlowAlgorithm
+from .run_analysis import RunAnalysisAlgorithm
 
 __all__ = ["QDrainageProvider"]
 
@@ -69,9 +70,9 @@ class QDrainageProvider(QgsProcessingProvider):
         :class:`FlowArrowsAlgorithm`, which consumes the D8 direction
         raster those algorithms produce. Task 4.3 appends
         :class:`DeriveCatchmentParametersAlgorithm`. Task 5.1 appends
-        :class:`ImportIDFCurveAlgorithm`. Later tasks (5.2)
-        append their algorithms here without changing anything above this
-        method.
+        :class:`ImportIDFCurveAlgorithm`. Task 5.2 appends
+        :class:`RunAnalysisAlgorithm`. Later tasks append their algorithms
+        here without changing anything above this method.
         """
         algorithms: List[QgsProcessingAlgorithm] = [
             RationalPeakFlowAlgorithm(),
@@ -82,6 +83,7 @@ class QDrainageProvider(QgsProcessingProvider):
             FlowArrowsAlgorithm(),
             DeriveCatchmentParametersAlgorithm(),
             ImportIDFCurveAlgorithm(),
+            RunAnalysisAlgorithm(),
         ]
         for algorithm in algorithms:
             self.addAlgorithm(algorithm)

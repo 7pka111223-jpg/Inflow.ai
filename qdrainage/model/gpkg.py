@@ -1897,6 +1897,17 @@ class ModelGeoPackage:
             "warnings": tuple(json.loads(row[5])),
         }
 
+    def list_run_ids(self) -> Tuple[str, ...]:
+        """All run ids, insertion order.
+
+        Mirrors :meth:`list_catchment_ids` / :meth:`list_design_event_ids` --
+        the dock uses this to compute
+        :attr:`~qdrainage.gui.workflow.ModelState.has_run` (true once at
+        least one run has been saved) without tracking a separate flag.
+        """
+        rows = self._conn.execute("SELECT id FROM runs ORDER BY rowid").fetchall()
+        return tuple(row[0] for row in rows)
+
     def write_hydrograph_rows(self, rows: Sequence[HydrographRow]) -> None:
         """Insert long-format hydrograph ordinates.
 

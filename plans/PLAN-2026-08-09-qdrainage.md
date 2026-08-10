@@ -333,6 +333,15 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 
 ---
 
+### Task 5.6 [model: claude-sonnet-5 | effort: high] — ADDED 2026-08-10 during execution
+**Context:** A second gap in the original plan, found while building the results tabs. Task 2.1's schema stores `hydrographs` long-format but **no table holds the scalar per-catchment peak flows**, so a `RunResult` cannot be rebuilt from disk: reopening a saved model loses every peak-flow number. That silently contradicts the settled design that runs are "versioned, never overwritten, so two scenarios can be compared side by side" — today they can only be compared within one session, via an in-memory cache. Tasks 6.1, 6.2 and 6.3 all consume run results, so this blocks Phase 6.
+**Inputs:** `qdrainage/model/gpkg.py` (schema v4), `qdrainage/model/run_orchestration.py` (`persist_run`), `qdrainage/hydrology/results.py` (`RunResult`, `CatchmentEventResult`), `qdrainage/gui/results/container.py` (currently caches runs in memory).
+**Work:** Add a `catchment_results` table (`run_id` FK, `catchment_id`, `return_period_yr`, `peak_cumecs`, plus the per-event scalars `CatchmentEventResult` carries — tc_minutes, tc_floored, rainfall depth/intensity, runoff depth, and the approximation flag on Rational hydrographs). Bump the schema version and add a migration through the existing `MIGRATIONS` framework. Persist it inside `persist_run`'s **existing single transaction** so cancellation stays atomic. Add `read_run_result(run_id)` rebuilding a full `RunResult` from disk, and switch the results tabs from their in-memory cache to reading runs through it.
+**Scope fence:** Do not change any calculation. Do not add control storage (6.1). Do not alter the `hydrographs` table's shape.
+**Output:** The schema change and migration, `read_run_result`, updated `persist_run`, results tabs reading from disk, tests.
+**Acceptance:** `pytest tests/` passes; a test runs an analysis, closes the model, **reopens it in a fresh `ModelGeoPackage` and rebuilds a `RunResult` whose peaks and hydrographs equal the original**; a test migrates a real v4 database and finds the new table; a cancelled run still writes nothing (the existing transactional tests must still pass); two runs completed in different sessions compare correctly.
+**Depends on:** 5.2, 5.4
+
 ## Phase 6 — Controls, reporting, ship
 
 ### Task 6.1 [model: claude-sonnet-5 | effort: high]

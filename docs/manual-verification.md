@@ -77,3 +77,25 @@ against a real output layer and asserts no warning was raised -- once that
 test has actually run (see item 1's status), this item is closed. It is
 listed here only because, like the rest of this document, it was an
 unverified assumption at build time.
+
+## Qt6 migration: unscoped enum members
+
+Nine attribute accesses still name unscoped Qt enum members, which PyQt5
+accepts and **PyQt6 removed**. They work on QGIS 3.40 (Qt5) and will raise
+`AttributeError` on a Qt6 build:
+
+| File | Line | Access | Qt6 form |
+| --- | --- | --- | --- |
+| `qdrainage/gui/results/hydrographs_tab.py` | 182, 199 | `Qt.UserRole` | `Qt.ItemDataRole.UserRole` |
+| `qdrainage/gui/tools/draw_catchment.py` | 66 | `Qt.CrossCursor` | `Qt.CursorShape.CrossCursor` |
+| `qdrainage/gui/tools/draw_catchment.py` | 71, 75 | `Qt.LeftButton`, `Qt.RightButton` | `Qt.MouseButton.*` |
+| `qdrainage/gui/tools/draw_catchment.py` | 82 | `Qt.Key_Escape` | `Qt.Key.Key_Escape` |
+| `qdrainage/gui/tools/pour_point.py` | 70, 75 | `Qt.CrossCursor`, `Qt.LeftButton` | as above |
+| `qdrainage/plugin.py` | 73 | `Qt.RightDockWidgetArea` | `Qt.DockWidgetArea.RightDockWidgetArea` |
+
+Not a defect on the supported target (QGIS 3.40 is Qt5), but it must be
+resolved before QGIS 4.x. The scoped forms shown above work on **both**
+PyQt5 and PyQt6, so the migration can be done at any time without a
+compatibility shim. Regenerate this list with:
+
+    python3 -c "import ast,pathlib;print('\n'.join(f'{p}:{n.lineno} Qt.{n.attr}' for p in sorted(pathlib.Path('qdrainage').rglob('*.py')) for n in ast.walk(ast.parse(p.read_text())) if isinstance(n,ast.Attribute) and isinstance(n.value,ast.Name) and n.value.id=='Qt'))"

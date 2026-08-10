@@ -212,6 +212,7 @@ from qgis.PyQt.QtWidgets import (
     QListWidget,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -409,7 +410,32 @@ class QDrainageDock(QDockWidget):
         layout.addWidget(self._build_results_group())
         layout.addStretch(1)
 
-        self.setWidget(root)
+        # The workflow is twelve stacked group boxes, which is taller than
+        # a laptop screen once a few of them are populated -- without a
+        # scroll area the later steps (run, controls, results) are simply
+        # unreachable, since a QDockWidget clips its content rather than
+        # growing a scrollbar of its own.
+        #
+        # setWidgetResizable(True) is the part that matters: without it the
+        # scroll area keeps the content at its size hint and never reflows
+        # it to the dock's width, so the user gets a horizontal scrollbar
+        # instead of the wrapping they expect when docking narrow.
+        # Both scrollbar policies are deliberately left at their default,
+        # which is already ScrollBarAsNeeded. Setting them explicitly would
+        # mean naming Qt.ScrollBarAsNeeded, an unscoped enum member that
+        # PyQt6 removed. (Nine such accesses do still exist elsewhere in
+        # this plugin -- see the Qt6 note in docs/manual-verification.md --
+        # so this is one fewer to migrate, not a claim the codebase is
+        # already clean.)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(root)
+        # Give the dock a floor wide enough for the group-box contents, so
+        # docking it narrow scrolls horizontally rather than truncating
+        # labels and spin boxes to unusable widths.
+        scroll.setMinimumWidth(320)
+
+        self.setWidget(scroll)
 
     def _build_model_group(self) -> QGroupBox:
         group = QGroupBox(self.tr("Model"), self)

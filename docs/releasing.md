@@ -2,6 +2,48 @@
 
 This document covers how to release a new version of QDrainage to GitHub and to the QGIS plugin repository.
 
+## Pre-release gate — read this before tagging
+
+The mechanics below will happily build and publish a ZIP whether or not the
+plugin is fit to publish. These are the checks that decide whether it is.
+They are tracked in full, with file references, in
+[`docs/pre-release-review.md`](pre-release-review.md).
+
+**Blockers — do not publish a non-experimental release until each is cleared:**
+
+1. **SCS 24-hour distribution ordinates are an unverified reconstruction.**
+   `qdrainage/resources/scs_24hr_distributions.csv` holds a reconstruction of
+   the Type I/IA/II/III mass curves, not a transcription of TR-55 Appendix B /
+   NEH-630 Chapter 4 — every NRCS host was unreachable from the build
+   environment. The file's own header and `docs/validation.md` say so. Clear
+   it by transcribing the ordinates from the primary publication (a
+   public-domain US-government data product) in an environment with network
+   access, or from a print copy, and then re-running the storm-profile tests.
+2. **Every unchecked item in
+   [`docs/manual-verification.md`](manual-verification.md).** Currently that
+   means flow-arrow marker orientation: the shipped style assumes QGIS's
+   built-in arrow marker points north at `angle = 0`, and nobody has looked at
+   a rendered map to confirm it. A wrong assumption there rotates every arrow
+   in every project by a fixed offset and still looks plausible.
+3. **The `integration` CI job must have passed at least once.** It runs
+   `tests/integration/` inside `qgis/qgis:release-3_40` and is the only place
+   any QGIS-facing code in this plugin is executed. Check the Actions tab for
+   a green `integration` run on the commit being tagged — a skipped or
+   never-run job is not a pass.
+
+**Also confirm:**
+
+- `qdrainage/metadata.txt` declares `icon=resources/icons/qdrainage.png`, but
+  `qdrainage/resources/icons/` currently ships no such file. The plugin code
+  falls back to a default icon, so this is cosmetic, but the plugin-manager
+  listing will show a blank icon until the file is added.
+- `experimental=True` in `qdrainage/metadata.txt`. Leave it set until
+  blockers 1–3 are cleared; clearing it is the act of saying the numbers may
+  be relied on.
+- `python3 scripts/build_validation_doc.py` and
+  `python3 scripts/build_example_dataset.py` both leave the tree clean (the
+  `test` CI job enforces this).
+
 ## Automated GitHub Release
 
 The `.github/workflows/release.yml` workflow automatically builds and publishes releases to GitHub when you push a version tag.

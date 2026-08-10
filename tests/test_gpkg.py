@@ -717,3 +717,170 @@ def test_context_manager_closes_connection(gpkg_path):
 
     with pytest.raises(sqlite3.ProgrammingError):
         m.connection.execute("SELECT 1")
+
+
+# ---------------------------------------------------------------------------
+# real v1 -> v5 migration chain (task 6.6)
+#
+# The synthetic v0 -> v1 test above proves the *machinery*. This proves the
+# four registered migrations actually compose: an on-disk database in true
+# schema-1 shape, holding a catchment row written before any of them
+# existed, is opened and comes out at CURRENT_SCHEMA_VERSION with every
+# column, table and trigger a freshly created file has, and with its
+# pre-existing row still readable. Nothing here needs QGIS or OGR -- it is
+# all stdlib sqlite3 against the file.
+# ---------------------------------------------------------------------------
+
+
+#: Columns added to ``catchments`` after schema 1, in the order the
+#: migrations add them: ``tc_by_method_json`` at 1->2, then the two notes
+#: at 2->3.
+_POST_V1_CATCHMENT_COLUMNS = (
+    "tc_by_method_json",
+    "cn_note",
+    "runoff_coefficient_note",
+)
+
+#: Tables created after schema 1: ``design_events`` at 3->4,
+#: ``catchment_results`` at 4->5.
+_POST_V1_TABLES = ("design_events", "catchment_results")
+
+
+def _downgrade_to_schema_1(path):
+    """Rewrite a freshly created v5 file into true schema-1 shape.
+
+    Undoes exactly what the four registered migrations do, in reverse: drop
+    the two tables they create (and their ``gpkg_contents`` registrations),
+    drop the three columns they add, drop the geometry-edit trigger 1->2
+    installs, and set ``meta.schema_version`` back to 1.
+    """
+    conn = sqlite3.connect(path)
+    for table in _POST_V1_TABLES:
+        conn.execute("DROP TABLE {0}".format(table))
+        conn.execute("DELETE FROM gpkg_contents WHERE table_name = ?", (table,))
+    conn.execute("DROP TRIGGER trg_catchments_geom_edit_marks_stale")
+    for column in _POST_V1_CATCHMENT_COLUMNS:
+        conn.execute("ALTER TABLE catchments DROP COLUMN {0}".format(column))
+    conn.execute("UPDATE meta SET schema_version = 1 WHERE id = 1")
+    conn.commit()
+    conn.close()
+
+
+def _catchment_columns(conn):
+    return {row[1] for row in conn.execute("PRAGMA table_info(catchments)")}
+
+
+def _table_names(conn):
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    return {row[0] for row in rows}
+
+
+def test_downgrade_helper_really_produces_schema_1(gpkg_path):
+    """Guard the guard: if this ever stops producing a v1-shaped file, the
+    migration test below would silently be testing nothing."""
+    with ModelGeoPackage.create(gpkg_path, crs="EPSG:27700") as m:
+        m.write_catchment(_make_catchment(), (_square_ring(),))
+
+    _downgrade_to_schema_1(gpkg_path)
+
+    conn = sqlite3.connect(gpkg_path)
+    assert conn.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()[0] == 1
+    columns = _catchment_columns(conn)
+    for column in _POST_V1_CATCHMENT_COLUMNS:
+        assert column not in columns
+    tables = _table_names(conn)
+    for table in _POST_V1_TABLES:
+        assert table not in tables
+    triggers = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+    }
+    assert "trg_catchments_geom_edit_marks_stale" not in triggers
+    conn.close()
+
+
+def test_v1_database_migrates_cleanly_to_current_schema(gpkg_path):
+    with ModelGeoPackage.create(gpkg_path, crs="EPSG:27700") as m:
+        m.write_catchment(_make_catchment(), (_square_ring(),))
+
+    _downgrade_to_schema_1(gpkg_path)
+
+    with ModelGeoPackage.open(gpkg_path) as migrated:
+        meta = migrated.read_meta()
+        assert meta["schema_version"] == CURRENT_SCHEMA_VERSION
+
+        conn = migrated.connection
+        columns = _catchment_columns(conn)
+        for column in _POST_V1_CATCHMENT_COLUMNS:
+            assert column in columns, column
+
+        tables = _table_names(conn)
+        for table in _POST_V1_TABLES:
+            assert table in tables, table
+
+        # Both new tables must also be registered in gpkg_contents, or a
+        # GDAL/OGR reader will not see them at all.
+        registered = {
+            row[0] for row in conn.execute("SELECT table_name FROM gpkg_contents")
+        }
+        for table in _POST_V1_TABLES:
+            assert table in registered, table
+
+        triggers = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+            )
+        }
+        assert "trg_catchments_geom_edit_marks_stale" in triggers
+
+        # The pre-migration row survived, and the columns the migrations
+        # added read back as the honest "never recorded" value.
+        catchment, rings = migrated.read_catchment("C-01")
+        assert catchment.area_m2 == 10000.0
+        assert catchment.cn == 78.0
+        assert catchment.tc_by_method is None
+        assert catchment.cn_note is None
+        assert catchment.runoff_coefficient_note is None
+        assert tuple(rings[0]) == _square_ring()
+
+
+def test_migrated_v1_database_matches_a_freshly_created_one(gpkg_path, tmp_path):
+    """A migrated file and a newly created file must be the same shape --
+    otherwise a user who upgrades gets subtly different behaviour from a
+    user who starts fresh."""
+    with ModelGeoPackage.create(gpkg_path, crs="EPSG:27700") as m:
+        m.write_catchment(_make_catchment(), (_square_ring(),))
+    _downgrade_to_schema_1(gpkg_path)
+
+    fresh_path = str(tmp_path / "fresh.gpkg")
+    with ModelGeoPackage.create(fresh_path, crs="EPSG:27700") as fresh:
+        fresh_columns = _catchment_columns(fresh.connection)
+        fresh_tables = _table_names(fresh.connection)
+
+    with ModelGeoPackage.open(gpkg_path) as migrated:
+        assert _catchment_columns(migrated.connection) == fresh_columns
+        assert _table_names(migrated.connection) == fresh_tables
+
+
+def test_geometry_edit_trigger_works_after_migration(gpkg_path):
+    """The 1->2 migration installs the trigger; prove it actually fires in
+    the migrated file, not merely that its DDL is present."""
+    with ModelGeoPackage.create(gpkg_path, crs="EPSG:27700") as m:
+        m.write_catchment(_make_catchment(), (_square_ring(),))
+    _downgrade_to_schema_1(gpkg_path)
+
+    with ModelGeoPackage.open(gpkg_path) as migrated:
+        migrated.connection.execute(
+            "UPDATE catchments SET params_stale = 0 WHERE id = 'C-01'"
+        )
+        moved = tuple((x + 10.0, y + 10.0) for x, y in _square_ring())
+        migrated.connection.execute(
+            "UPDATE catchments SET geom = ? WHERE id = 'C-01'",
+            (encode_polygon([moved], srs_id=27700),),
+        )
+        migrated.connection.commit()
+        stale = migrated.connection.execute(
+            "SELECT params_stale FROM catchments WHERE id = 'C-01'"
+        ).fetchone()[0]
+        assert stale == 1

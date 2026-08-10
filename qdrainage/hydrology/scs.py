@@ -161,7 +161,14 @@ class UnitHydrographSpec:
 def metric_peak_constant(peak_rate_factor: float = DEFAULT_PEAK_RATE_FACTOR) -> float:
     """Metric peak constant for a given peak rate factor.
 
-    ``constant = 2.08 * PRF / 484``, in (m3/s).hr/(km2.mm).
+    ``constant = (5/24) * PRF / 484``, in (m3/s).hr/(km2.mm), i.e.
+    :data:`METRIC_PEAK_CONSTANT_484` scaled by ``PRF / 484``.
+
+    The textbook "2.08" is deliberately **not** the number here: that is the
+    same physical constant with the runoff depth ``Q`` in centimetres, and
+    this package's SI-internal rule is millimetres. Writing ``2.08`` in this
+    expression would make every SCS peak flow 10x too large. See
+    :data:`METRIC_PEAK_CONSTANT_484` for the full derivation.
 
     Args:
         peak_rate_factor: Peak rate factor, dimensionless.

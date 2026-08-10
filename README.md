@@ -47,7 +47,7 @@ This statement reflects the role of QDrainage as an analysis tool to support eng
 - [Validation](docs/validation.md) — Hydrological method validation and test results
 - [Lookup Tables](docs/lookup-tables.md) — CN and C value tables and guidance
 - [Releasing](docs/releasing.md) — How to build and publish new versions
-- [Manual Verification](docs/manual-verification.md) — Procedures for field verification
+- [Manual Verification](docs/manual-verification.md) — **Pre-release checklist of build assumptions that only a human at a QGIS session can confirm**
 
 ## Contributing
 

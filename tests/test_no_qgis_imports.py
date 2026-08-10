@@ -26,13 +26,26 @@ def test_no_qgis_imports_in_hydrology_terrain():
     """
     Test that no .py files under hydrology/, terrain/ or model/ import QGIS or PyQt modules.
 
-    Checks for top-level imports of:
-    - qgis
-    - PyQt5
-    - PyQt6
-    - processing
+    Checks every ``import`` node in the file (``ast.walk``, so a lazy
+    import inside a function body is caught too) for:
+    - qgis, PyQt5, PyQt6, PyQt4, processing -- the QGIS/Qt stack
+    - osgeo, gdal, ogr -- GDAL bindings. These packages must stay readable
+      from arrays and paths alone; all GDAL I/O belongs in
+      ``qdrainage/provider/raster_io.py``, which is QGIS-side by design.
+    - matplotlib -- plotting is optional and lives behind
+      ``qdrainage/gui/plotting.py``'s guarded factory.
     """
-    forbidden_modules = {"qgis", "PyQt5", "PyQt6", "processing"}
+    forbidden_modules = {
+        "qgis",
+        "PyQt4",
+        "PyQt5",
+        "PyQt6",
+        "processing",
+        "osgeo",
+        "gdal",
+        "ogr",
+        "matplotlib",
+    }
     repo_root = Path(__file__).parent.parent
     hydrology_dir = repo_root / "qdrainage" / "hydrology"
     terrain_dir = repo_root / "qdrainage" / "terrain"

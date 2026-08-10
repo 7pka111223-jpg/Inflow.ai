@@ -290,7 +290,9 @@ class RainfallPanelWidget(QGroupBox):
         rp_row = QHBoxLayout()
         rp_row.addWidget(QLabel(self.tr("Return periods, years (comma-separated):"), group))
         self._return_periods_edit = QLineEdit(group)
-        self._return_periods_edit.setPlaceholderText("2, 10, 100")
+        # Translated: the separator between numbers is locale-dependent
+        # (a decimal-comma locale reads "2, 10, 100" as five values).
+        self._return_periods_edit.setPlaceholderText(self.tr("2, 10, 100"))
         rp_row.addWidget(self._return_periods_edit)
         layout.addLayout(rp_row)
 

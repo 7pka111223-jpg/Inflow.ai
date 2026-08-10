@@ -231,6 +231,7 @@ from ..model.gpkg import (
     ModelGeoPackage,
     SchemaVersionError,
 )
+from ..provider import raster_common
 from ..provider.common import require_projected_crs
 from ..terrain import (
     DEFAULT_SNAP_RADIUS_CELLS,
@@ -647,6 +648,32 @@ class QDrainageDock(QDockWidget):
         )
         filled_dem_button.clicked.connect(self._on_browse_filled_dem_clicked)
         layout.addWidget(filled_dem_button)
+
+        # Parity with the "DEM vertical unit" parameter every terrain
+        # Processing algorithm exposes (see
+        # qdrainage.provider.raster_common.VERTICAL_UNIT_LABELS). Without
+        # it this dock action silently assumed metres, so a DEM in feet
+        # produced slopes 3.28x too steep -- and Kirpich's S**-0.385 turns
+        # that into a Tc roughly 1.6x too short and a peak flow that is
+        # simply too large, with nothing on screen to say so.
+        vertical_unit_row = QHBoxLayout()
+        vertical_unit_row.addWidget(QLabel(self.tr("DEM vertical unit:"), group))
+        self._vertical_unit_combo = QComboBox(group)
+        for index, label in enumerate(raster_common.VERTICAL_UNIT_LABELS):
+            self._vertical_unit_combo.addItem(self.tr(label), index)
+        self._vertical_unit_combo.setCurrentIndex(raster_common.METRES_INDEX)
+        self._vertical_unit_combo.setToolTip(
+            self.tr(
+                "The unit the filled DEM's elevation values are stored in. "
+                "Elevations are converted to metres before any slope is "
+                "derived; the horizontal cell size always comes from the "
+                "CRS unchanged. Set this wrong and every slope, time of "
+                "concentration and peak flow is wrong by a fixed factor "
+                "without any other visible symptom."
+            )
+        )
+        vertical_unit_row.addWidget(self._vertical_unit_combo)
+        layout.addLayout(vertical_unit_row)
 
         tc_row = QHBoxLayout()
         tc_row.addWidget(QLabel(self.tr("Tc method to select:"), group))
@@ -1420,7 +1447,23 @@ class QDrainageDock(QDockWidget):
                 )
                 return
 
-        crs_authid = QgsProject.instance().crs().authid()
+        project_crs = QgsProject.instance().crs()
+        # The model CRS is the CRS every stored area_m2 / perimeter_m /
+        # centroid is expressed in, and QgsGeometry.area() returns squared
+        # CRS units with no unit awareness at all. Creating a model in a
+        # geographic CRS would therefore store areas in square degrees and
+        # feed them straight into the Rational and SCS equations as if they
+        # were square metres -- a wrong answer that looks like a right one.
+        # Block it here, at the point the model CRS is chosen, for the same
+        # reason require_projected_crs blocks it in every Processing
+        # algorithm.
+        try:
+            require_projected_crs(project_crs, self.tr("current project"))
+        except QgsProcessingException as exc:
+            QMessageBox.warning(self, self.tr("Create Model GeoPackage"), str(exc))
+            return
+
+        crs_authid = project_crs.authid()
         if not crs_authid.upper().startswith("EPSG:"):
             QMessageBox.warning(
                 self,
@@ -1604,6 +1647,8 @@ class QDrainageDock(QDockWidget):
             # The model could in principle have been closed mid-draw; guard
             # rather than crash the dock.
             return
+        if not self._model_crs_is_projected(self.tr("Draw Catchment")):
+            return
 
         ring = self._to_model_crs(vertices)
         geom = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in ring]])
@@ -1634,6 +1679,36 @@ class QDrainageDock(QDockWidget):
         self._refresh_catchments_layer_in_project()
 
         self._refresh_all()
+
+    def _model_crs_is_projected(self, title: str) -> bool:
+        """Hard geographic-CRS block for the model's own CRS.
+
+        :meth:`_on_new_model_clicked` blocks a geographic project CRS when a
+        model is *created*, but a model file can also arrive by any other
+        route -- created by an older build, by a colleague, or by hand -- so
+        every entry point that is about to compute and store an area, a
+        perimeter or a length re-checks the CRS actually recorded in the
+        file. ``QgsGeometry.area()`` returns squared CRS units and knows
+        nothing about what those units are; in a geographic CRS it silently
+        yields square degrees, which the hydrology package would consume as
+        square metres.
+
+        Args:
+            title: Message-box title for the entry point being guarded.
+
+        Returns:
+            ``True`` when the model CRS is projected and the caller may
+            proceed; ``False`` after warning the user.
+        """
+        if self._model is None:
+            return False
+        model_crs = QgsCoordinateReferenceSystem("EPSG:{0}".format(self._model.srs_id))
+        try:
+            require_projected_crs(model_crs, self.tr("model GeoPackage"))
+        except QgsProcessingException as exc:
+            QMessageBox.warning(self, title, str(exc))
+            return False
+        return True
 
     def _to_model_crs(self, vertices: List[QgsPointXY]) -> List:
         canvas_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
@@ -1949,6 +2024,8 @@ class QDrainageDock(QDockWidget):
     def _delineate_from_point(self, point: QgsPointXY) -> None:
         if self._model is None or self._direction_layer is None or self._accumulation_layer is None:
             return  # guarded already by _on_delineate_toggled; defensive only
+        if not self._model_crs_is_projected(self.tr("Pour Point")):
+            return
 
         try:
             raster_point = self._transform_to_layer_crs(point, self._direction_layer)
@@ -2178,8 +2255,25 @@ class QDrainageDock(QDockWidget):
             QMessageBox.warning(self, self.tr("Derive Parameters"), str(exc))
             return
 
+        # The DEM check above covers the slope/flow-path side; this covers
+        # the planimetric area and perimeter, which are recomputed from the
+        # stored ring in the *model* CRS and written back by
+        # write_catchment_parameters.
+        if not self._model_crs_is_projected(self.tr("Derive Parameters")):
+            return
+
         try:
             elevation_array = self._read_raster_array(self._filled_dem_layer)
+            # Convert to metres exactly once, here, before any slope is
+            # taken -- the same single conversion point
+            # qdrainage.provider.raster_io.load_dem uses for the Processing
+            # algorithms. NaN (nodata) survives the multiply unchanged.
+            unit_index = self._vertical_unit_combo.currentData()
+            if unit_index is None:
+                unit_index = raster_common.METRES_INDEX
+            factor = raster_common.vertical_unit_factor(unit_index)
+            if factor != 1.0:
+                elevation_array = elevation_array * factor
             direction_array = self._read_direction_array(self._direction_layer)
         except Exception as exc:  # noqa: BLE001 - never crash the dock on a click
             QMessageBox.critical(

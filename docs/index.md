@@ -18,7 +18,7 @@ Get up and running with QDrainage using the bundled example dataset.
 
 ### Usage & Data
 - [Lookup Tables Reference](lookup-tables.md) — CN and C value tables, guidance on selecting appropriate values, sourcing updates
-- [Manual Verification Procedures](manual-verification.md) — Field methods to verify modeled outputs
+- [Manual Verification Checklist](manual-verification.md) — Build assumptions (such as flow-arrow orientation) that no automated test can confirm and a human must check in QGIS before relying on the output
 
 ### Technical & Scientific
 - [Hydrological Validation](validation.md) — Validation test suite results, method assumptions, scientific basis

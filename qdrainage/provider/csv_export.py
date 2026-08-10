@@ -25,6 +25,7 @@ from qgis.core import (
     QgsProcessingFeedback,
     QgsProcessingParameterEnum,
     QgsProcessingParameterFile,
+    QgsProcessingParameterFileDestination,
     QgsProcessingParameterString,
 )
 from qgis.PyQt.QtCore import QCoreApplication
@@ -122,12 +123,18 @@ class ExportRunAsCSVAlgorithm(QgsProcessingAlgorithm):
                 optional=True,
             )
         )
+        # An output path is a QgsProcessingParameterFileDestination, not a
+        # QgsProcessingParameterFile with a "save" behavior -- the latter's
+        # Behavior enum only has File and Folder, both of which mean "an
+        # existing input". This previously read
+        # QgsProcessingParameterFile.SaveFile, which does not exist and
+        # raised AttributeError while the provider was loading its
+        # algorithms, taking the whole plugin down at QGIS startup.
         self.addParameter(
-            QgsProcessingParameterFile(
+            QgsProcessingParameterFileDestination(
                 self.OUTPUT_FILE,
                 self.tr("Output CSV file"),
                 fileFilter=self.tr("CSV files (*.csv)"),
-                behavior=QgsProcessingParameterFile.SaveFile,
             )
         )
 
@@ -194,8 +201,13 @@ class ExportRunAsCSVAlgorithm(QgsProcessingAlgorithm):
             finally:
                 model.close()
 
-            # Write to file.
-            output_file = self.parameterAsFile(parameters, self.OUTPUT_FILE, context)
+            # Write to file. parameterAsFileOutput (not parameterAsFile) is
+            # the accessor for a destination parameter -- it resolves the
+            # "save to a temporary file" case, which parameterAsFile does
+            # not, since that one expects an existing input path.
+            output_file = self.parameterAsFileOutput(
+                parameters, self.OUTPUT_FILE, context
+            )
             try:
                 with open(output_file, "w", newline="", encoding="utf-8") as f:
                     f.write(csv_text)

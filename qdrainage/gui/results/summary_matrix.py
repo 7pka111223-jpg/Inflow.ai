@@ -37,7 +37,7 @@ from typing import Dict, Optional, Tuple
 from ...hydrology.results import RunResult
 from ..results_layer import q_field_name
 
-__all__ = ["SummaryMatrix", "build_summary_matrix"]
+__all__ = ["SummaryMatrix", "build_summary_matrix", "summary_matrix_to_tsv"]
 
 
 @dataclass(frozen=True)
@@ -116,3 +116,32 @@ def build_summary_matrix(run_result: RunResult) -> SummaryMatrix:
         column_return_periods_yr=return_periods_yr,
         cells=cells,
     )
+
+
+def summary_matrix_to_tsv(matrix: SummaryMatrix, row_header: str = "catchment") -> str:
+    """Tab-separated rendering of a :class:`SummaryMatrix`, for the clipboard.
+
+    Deliberately not :mod:`qdrainage.io.csv_export`'s comma-separated,
+    assumptions-headed CSV (that format is for a saved file, via "Export
+    CSV..."); this bare tab-separated grid is what "Copy to Clipboard"
+    hands to ``QApplication.clipboard().setText(...)`` so it pastes cleanly
+    into a spreadsheet cell selection with no quoting to worry about.
+
+    Args:
+        matrix: The matrix to render, normally from :func:`build_summary_matrix`.
+        row_header: Label for the leading (catchment) column.
+
+    Returns:
+        One header line (``row_header`` then each of
+        :attr:`~SummaryMatrix.column_headers`), then one line per row
+        (:attr:`~SummaryMatrix.row_labels` then each cell), all tab-joined.
+        A ``None`` cell renders as an empty field -- the same "blank, never
+        0.0" rule as every other rendering of this matrix (see the module
+        docstring).
+    """
+    header = "\t".join((row_header,) + matrix.column_headers)
+    lines = [header]
+    for row_label, row_cells in zip(matrix.row_labels, matrix.cells):
+        cells = tuple("" if value is None else str(value) for value in row_cells)
+        lines.append("\t".join((row_label,) + cells))
+    return "\n".join(lines)

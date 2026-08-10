@@ -12,9 +12,27 @@ selection and design-event definition -- and the run panel (task 5.2,
 :mod:`qdrainage.gui.run_panel`) -- scenario configuration, a ``QgsTask``-backed
 "Run"/"Cancel", and the results-to-layer join (task 4.4,
 :mod:`qdrainage.gui.results_join`/:mod:`qdrainage.gui.results_layer`)
-triggered on completion. The remaining step is still a clearly-marked
-placeholder -- the results tabs (task 5.4) are out of this task's scope and
-are left as a disabled, labelled section rather than stubbed-out behaviour.
+triggered on completion, and the results tabs (task 5.4,
+:mod:`qdrainage.gui.results.container`) -- Summary, Hydrographs and
+Controls, plus the scenario/run selector that lets two runs be compared.
+
+Results tabs
+-------------
+:class:`~qdrainage.gui.results.container.ResultsTabsWidget` is built once in
+:meth:`_build_ui` (:meth:`_build_results_group`), given
+:meth:`_on_results_run_selected` as its ``on_run_selected`` callback so the
+assumptions strip always reflects whichever run the selector currently has
+active (not necessarily the most recently executed one -- see that module's
+docstring). It does not read the model GeoPackage itself: :meth:`_refresh_all`
+forwards :attr:`~qdrainage.gui.run_panel.RunPanelWidget.last_result` into it
+via :meth:`~qdrainage.gui.results.container.ResultsTabsWidget.add_run`
+exactly once per newly completed run (tracked by :attr:`_last_added_run_id`,
+so a run already registered is not re-added on every unrelated refresh),
+and :meth:`_set_model` clears its
+cache so a run from a previously open model can never be shown against a
+different model's catchments -- see
+:mod:`qdrainage.gui.results.container`'s module docstring for why that
+cache, not the GeoPackage, is this build's source of truth for past runs.
 
 Rainfall panel
 ---------------
@@ -192,6 +210,7 @@ from qgis.PyQt.QtWidgets import (
 from ..hydrology.catchment import Catchment, Point2D
 from ..hydrology.errors import InsufficientDataError
 from ..hydrology.losses import CN_MAX, CN_MIN
+from ..hydrology.results import RunResult
 from ..hydrology.tc import DEFAULT_MIN_TC_MINUTES, TcMethod, time_of_concentration
 from ..model.gpkg import ModelError, ModelGeoPackage, SchemaVersionError
 from ..provider.common import require_projected_crs
@@ -220,6 +239,7 @@ from .lookup import (
     manual_entry_note,
 )
 from .rainfall_panel import RainfallPanelWidget
+from .results.container import ResultsTabsWidget
 from .run_panel import RunPanelWidget
 from .tools.draw_catchment import DrawCatchmentTool
 from .tools.pour_point import PourPointTool
@@ -287,6 +307,13 @@ class QDrainageDock(QDockWidget):
         # run never blocks the UI thread. Built once in _build_ui.
         self._run_panel: Optional[RunPanelWidget] = None
 
+        # Results tabs (task 5.4): Summary/Hydrographs/Controls + the
+        # scenario/run selector. Built once in _build_ui. See the module
+        # docstring's "Results tabs" section for how it is fed completed
+        # runs and cleared on model switch.
+        self._results_tabs: Optional[ResultsTabsWidget] = None
+        self._last_added_run_id: Optional[str] = None
+
         # Literal, self.tr()-wrapped display strings -- see the module
         # docstring on why qdrainage.gui.workflow itself never picks
         # translated text.
@@ -347,7 +374,7 @@ class QDrainageDock(QDockWidget):
         layout.addWidget(self._build_lookup_group())
         layout.addWidget(self._build_rainfall_group())
         layout.addWidget(self._build_run_group())
-        layout.addWidget(self._build_placeholder_group(WorkflowStep.RESULTS))
+        layout.addWidget(self._build_results_group())
         layout.addStretch(1)
 
         self.setWidget(root)
@@ -781,19 +808,17 @@ class QDrainageDock(QDockWidget):
         self._run_panel.set_message_bar(self.iface.messageBar())
         return self._run_panel
 
-    def _build_placeholder_group(self, step: WorkflowStep) -> QGroupBox:
-        group = QGroupBox(self._step_names[step], self)
+    def _build_results_group(self) -> QGroupBox:
+        """Build the results tabs (task 5.4): Summary, Hydrographs, Controls
+        plus the scenario/run selector. See the module docstring's "Results
+        tabs" section for the ``on_run_selected`` wiring to the assumptions
+        strip and for how the tabs are fed completed runs."""
+        group = QGroupBox(self._step_names[WorkflowStep.RESULTS], self)
         layout = QVBoxLayout(group)
-        label = QLabel(
-            self.tr(
-                "Not implemented in this build -- placeholder for a later "
-                "release."
-            ),
-            group,
+        self._results_tabs = ResultsTabsWidget(
+            group, on_run_selected=self._on_results_run_selected
         )
-        label.setWordWrap(True)
-        layout.addWidget(label)
-        group.setEnabled(False)
+        layout.addWidget(self._results_tabs)
         return group
 
     # ------------------------------------------------------------------
@@ -880,6 +905,36 @@ class QDrainageDock(QDockWidget):
             self._rainfall_panel.set_model(self._model)
         if self._run_panel is not None:
             self._run_panel.set_model(self._model, self._model_path)
+        self._sync_results_tabs()
+
+    def _sync_results_tabs(self) -> None:
+        """Forward a newly completed run into the results tabs (task 5.4).
+
+        ``_refresh_all`` runs after many unrelated actions, not only after a
+        run finishes, so this only calls
+        :meth:`~qdrainage.gui.results.container.ResultsTabsWidget.add_run`
+        when :attr:`~qdrainage.gui.run_panel.RunPanelWidget.last_result`
+        names a run id not already registered -- see the module docstring's
+        "Results tabs" section.
+        """
+        if self._results_tabs is None or self._run_panel is None:
+            return
+        result = self._run_panel.last_result
+        if result is not None and result.run_id != self._last_added_run_id:
+            self._results_tabs.add_run(result)
+            self._last_added_run_id = result.run_id
+
+    def _on_results_run_selected(self, run_result: Optional[RunResult]) -> None:
+        """The results tabs' scenario selector changed -- keep the
+        assumptions strip in step with whichever run is now displayed (task
+        5.4). See :mod:`qdrainage.gui.results.container`'s module docstring:
+        this reflects the *selected* run, not the last-executed one."""
+        if self._assumptions_strip is None:
+            return
+        if run_result is None:
+            self._assumptions_strip.clear()
+        else:
+            self._assumptions_strip.set_run_result(run_result)
 
     def _refresh_model_label(self) -> None:
         if self._model_path is None:
@@ -962,6 +1017,14 @@ class QDrainageDock(QDockWidget):
         self._model = model
         self._model_path = path
         self._dem_area_m2 = None
+
+        # Task 5.4: forget every run cached in the results tabs -- a run
+        # computed against the previous model's catchments must never be
+        # shown once a different model is open. See
+        # qdrainage.gui.results.container's module docstring.
+        self._last_added_run_id = None
+        if self._results_tabs is not None:
+            self._results_tabs.clear()
 
         # Best-effort: if a DEM was already registered on a previously
         # opened model, try to recover its footprint area for the coverage

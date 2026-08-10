@@ -4,7 +4,11 @@ tab matrix assembly (task 5.4).
 
 from __future__ import annotations
 
-from qdrainage.gui.results.summary_matrix import SummaryMatrix, build_summary_matrix
+from qdrainage.gui.results.summary_matrix import (
+    SummaryMatrix,
+    build_summary_matrix,
+    summary_matrix_to_tsv,
+)
 from qdrainage.gui.results_layer import q_field_name
 from qdrainage.hydrology.results import CatchmentEventResult, RunResult
 from qdrainage.hydrology.scenario import HydrographMethod, Scenario
@@ -200,3 +204,39 @@ def test_no_catchments_gives_empty_matrix() -> None:
     # Columns are still derived from the run's return periods even with no
     # catchments -- the header row is still meaningful.
     assert matrix.column_headers == ("Q_2", "Q_10")
+
+
+# ---------------------------------------------------------------------------
+# summary_matrix_to_tsv (clipboard rendering)
+# ---------------------------------------------------------------------------
+
+
+def test_tsv_header_row() -> None:
+    run_result = _run_result(
+        catchment_results=[_catchment_result("c1", "Catchment 1", 2.0, 0.5)],
+        return_periods_yr=[2.0],
+        catchment_ids=["c1"],
+    )
+    matrix = build_summary_matrix(run_result)
+    tsv = summary_matrix_to_tsv(matrix)
+    lines = tsv.split("\n")
+    assert lines[0] == "catchment\tQ_2"
+    assert lines[1] == "Catchment 1\t0.5"
+
+
+def test_tsv_missing_cell_is_blank_field_not_zero() -> None:
+    run_result = _run_result(
+        catchment_results=[
+            _catchment_result("c1", "Catchment 1", 2.0, 0.5),
+        ],
+        return_periods_yr=[2.0, 10.0],
+        catchment_ids=["c1"],
+    )
+    matrix = build_summary_matrix(run_result)
+    tsv = summary_matrix_to_tsv(matrix)
+    lines = tsv.split("\n")
+    # Header, then one data row with an explicitly empty second field.
+    assert lines[0] == "catchment\tQ_2\tQ_10"
+    fields = lines[1].split("\t")
+    assert fields == ["Catchment 1", "0.5", ""]
+    assert "0.0" not in fields

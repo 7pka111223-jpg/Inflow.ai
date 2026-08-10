@@ -255,7 +255,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** `pytest tests/test_watershed.py` passes with a hand-built D8 array whose upstream set is known exactly; clicking in a valley on the example DEM produces a plausible catchment polygon; the comparison overlay on a deliberately mis-drawn catchment shows a visible difference polygon and leaves the original geometry unmodified.
 **Depends on:** 3.2, 4.1
 
-### Task 4.3 [model: claude-sonnet-5 | effort: high]
+### Task 4.3 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-10
 **Context:** Derived parameters are stored as columns rather than computed live, so a user can open a model and read its numbers without the source DEM on disk — with a staleness flag telling them when those numbers no longer match the terrain.
 **Inputs:** `qdrainage/terrain/` (3.1), `qdrainage/hydrology/tc.py` (1.2), `qdrainage/model/gpkg.py` (2.1).
 **Work:** Implement a "Derive catchment parameters" Processing algorithm and a dock action computing, per catchment: **planimetric** area, perimeter, centroid, mean elevation, mean slope, **longest flow path** (traced through the D8 array from the hydraulically most distant cell to the outlet) and its **10–85 slope**. Write results into the `catchments` columns. Compute all three Tc methods and store both the selected value and the full set for side-by-side display. Set `params_stale = 1` whenever the stored `dem_hash` no longer matches the current DEM, and surface *why* in the UI. Add a "Recompute parameters" action clearing the flag.
@@ -264,7 +264,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** `pytest tests/test_catchment_params.py` passes with a synthetic catchment whose area, longest flow path and 10–85 slope are known analytically; deriving parameters on the example dataset populates every column; editing the DEM file sets `params_stale` and the dock shows a message naming the DEM; recomputing clears it.
 **Depends on:** 3.2, 4.1, 1.2
 
-### Task 4.4 [model: claude-sonnet-5 | effort: high] [P]
+### Task 4.4 [model: claude-sonnet-5 | effort: high] [P] ✅ done 2026-08-10
 **Context:** The map itself is the most persuasive output this plugin produces — peak flows joined back onto the catchment layer and styled by graduated colour. That join also gives the user a familiar QGIS surface for their results.
 **Inputs:** `qdrainage/model/gpkg.py` (2.1); the results tables.
 **Work:** Implement a results-to-layer join writing each run's per-return-period peak flows back onto the `catchments` layer as columns named `Q_2`, `Q_5`, `Q_10`, `Q_100` etc., and ship a graduated-symbology `.qml` keyed on a chosen return period. Add an "Assumptions strip" widget, always visible in the dock, showing the active **Tc method, `Ia` ratio, AMC state, climate uplift factor, PRF, and any Tc-floor clamps applied** — because each of these silently changes the numbers.
@@ -273,7 +273,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** After a run, the catchments layer gains one `Q_*` column per return period whose values equal the stored run results; applying the shipped style renders a graduated map; changing the Tc method updates the assumptions strip immediately; a catchment whose Tc was clamped to the floor is listed in the strip.
 **Depends on:** 2.1, 4.3
 
-### Task 4.5 [model: claude-sonnet-5 | effort: medium] [P]
+### Task 4.5 [model: claude-sonnet-5 | effort: medium] [P] ✅ done 2026-08-10
 **Context:** The two lookup tables have different legal footing: TR-55's CN tables are USDA publications and public domain, while the runoff-coefficient tables everyone actually uses come from copyrighted handbooks. Shipping one verbatim would be a real licensing problem in a GPLv3 repo.
 **Inputs:** `qdrainage/resources/`, the `catchments` schema from 2.1.
 **Work:** Ship `resources/lookup/cn_tr55.csv` transcribed from **TR-55 Tables 2-2a–2-2d** (land use × hydrologic soil group A–D) with a citation header, and `resources/lookup/c_values.csv` as a **short, clearly-labelled indicative starter set** using widely-agreed ranges for broad categories (roofs, asphalt, concrete, gravel, grass on flat/moderate/steep slopes) — not transcribed from any single copyrighted source. Implement area-weighted assignment: intersect catchments with a user-supplied landuse (and, for CN, soil-group) polygon layer, look up values from the editable CSV, and write the area-weighted result plus a note recording how it was derived. Support a manually typed value as an alternative. Write `docs/lookup-tables.md` presenting the CN table as authoritative-with-verification and the C table as "replace these with values from your local drainage standard", and flag both in the About dialog as **user-verifiable inputs, not software outputs**.
@@ -286,7 +286,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 
 ## Phase 5 — Rainfall, runs and results
 
-### Task 5.1 [model: claude-sonnet-5 | effort: medium]
+### Task 5.1 [model: claude-sonnet-5 | effort: medium] ✅ done 2026-08-10
 **Context:** The IDF and storm-profile machinery already exists in `hydrology/`; this task is the QGIS-side import, storage and editing surface for it.
 **Inputs:** `qdrainage/hydrology/idf.py`, `storms.py` (1.3); `gpkg.py` (2.1).
 **Work:** Build the rainfall panel in the dock: import an IDF CSV into the `idf_curves` table, optionally fit coefficients from it, preview the curve, select or import a storm profile into `storm_profiles`, and define a design event (return period set, duration, **climate uplift multiplier stored as a first-class field, not baked into the IDF**). Add a Processing algorithm exposing the same import so it can be scripted.
@@ -295,7 +295,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** Importing the example IDF CSV populates `idf_curves` and renders a preview plot; a stored design event round-trips through the GeoPackage with its uplift factor intact and separate from the IDF values; the fitted-coefficient path reproduces the tabulated intensities to within 5%.
 **Depends on:** 1.3, 2.1
 
-### Task 5.2 [model: claude-sonnet-5 | effort: high]
+### Task 5.2 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-10
 **Context:** A run is all catchments × a set of return periods, because the multi-return-period table *is* the deliverable in a drainage report. Building it as a loop over single runs would make the results UI awkward forever.
 **Inputs:** All of `qdrainage/hydrology/`; `gpkg.py` (2.1); catchment parameters (4.3); rainfall (5.1).
 **Work:** Implement the "Run analysis" Processing algorithm and dock action: capture every method choice into a new `scenarios` row, create a `runs` row referencing it, then for each catchment × each return period compute the Rational peak, the SCS-CN peak and hydrograph, and the Modified Rational hydrograph, writing hydrographs long-format into `hydrographs`. Results are **versioned, never overwritten**, so two scenarios can be compared side by side. Run inside a `QgsTask` with progress and cancel. On completion, trigger the results-to-layer join from task 4.4.
@@ -304,7 +304,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** A run over 3 catchments × 4 return periods writes 12 peak-flow records and 12 hydrographs; re-running with a different Tc method creates a second `runs` row and leaves the first intact; the `scenarios` row records every method choice such that the numbers can be traced back to their assumptions; cancelling mid-run leaves no partial `runs` row.
 **Depends on:** 1.4, 1.5, 4.3, 4.4, 5.1
 
-### Task 5.3 [model: claude-haiku-4-5 | effort: low] [P]
+### Task 5.3 [model: claude-haiku-4-5 | effort: low] [P] ✅ done 2026-08-10
 **Context:** matplotlib is bundled with the Windows QGIS installer and usually present elsewhere, but not guaranteed — so the import must be guarded and the plugin must degrade to a table rather than failing to load. This is a small, mechanical, well-specified piece of defensive plumbing.
 **Inputs:** none beyond the dock skeleton (4.1).
 **Work:** Create `qdrainage/gui/plotting.py` exposing a single `make_plot_widget(parent)` factory that attempts `from matplotlib.backends.backend_qtagg import FigureCanvas` inside a `try/except ImportError` and returns either a canvas-backed plot widget or a `QTableWidget` fallback that displays the same series as numbers. Expose `PLOTTING_AVAILABLE` as a module-level boolean. Add `matplotlib` to the `metadata.txt` plugin dependencies note and a docs line giving the install command for users who lack it.
@@ -313,7 +313,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** `python -c "import qdrainage.gui.plotting"` succeeds; simulating the ImportError (by monkeypatching `sys.modules['matplotlib']` to `None` in a test) makes `PLOTTING_AVAILABLE` false and `make_plot_widget` return a `QTableWidget` without raising.
 **Depends on:** 4.1
 
-### Task 5.4 [model: claude-sonnet-5 | effort: high]
+### Task 5.4 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-10
 **Context:** A run produces a peak matrix, many hydrographs, control summaries and warnings — too much for one panel. The three-tab split matches how the numbers are actually consumed.
 **Inputs:** Run results (5.2); the plotting factory (5.3); the assumptions strip (4.4).
 **Work:** Build three results tabs in the dock: **Summary** (a catchments × return-periods matrix of peak flows), **Hydrographs** (multi-select catchments, overlaid plot via `make_plot_widget`), and **Controls** (inflow summation per control, plus the storage figure once task 6.1 lands). Keep the assumptions strip visible above all three tabs rather than inside any one of them. Add a scenario selector so two runs can be compared.
@@ -322,7 +322,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** After a run the Summary tab shows one row per catchment and one column per return period matching the stored values; selecting two catchments in the Hydrographs tab overlays both series; with matplotlib unavailable the Hydrographs tab shows the table fallback and does not raise; switching the scenario selector changes the displayed numbers.
 **Depends on:** 5.2, 5.3, 4.4
 
-### Task 5.5 [model: claude-haiku-4-5 | effort: low] [P]
+### Task 5.5 [model: claude-haiku-4-5 | effort: low] [P] ✅ done 2026-08-10
 **Context:** CSV export is the real deliverable — engineers will move the numbers into Excel regardless of what renders on screen — and it is straightforward, well-specified work.
 **Inputs:** The `runs` and `hydrographs` tables (2.1, 5.2).
 **Work:** Implement CSV and clipboard export for: the peak-flow summary matrix, a selected hydrograph, and all hydrographs for a run (long format). Add an export button to each results tab and a matching Processing algorithm for scripted use. Include the scenario's assumptions (Tc method, Ia ratio, AMC state, uplift, PRF) as commented header lines at the top of every exported file.
@@ -333,7 +333,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 
 ---
 
-### Task 5.6 [model: claude-sonnet-5 | effort: high] — ADDED 2026-08-10 during execution
+### Task 5.6 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-10 — ADDED 2026-08-10 during execution
 **Context:** A second gap in the original plan, found while building the results tabs. Task 2.1's schema stores `hydrographs` long-format but **no table holds the scalar per-catchment peak flows**, so a `RunResult` cannot be rebuilt from disk: reopening a saved model loses every peak-flow number. That silently contradicts the settled design that runs are "versioned, never overwritten, so two scenarios can be compared side by side" — today they can only be compared within one session, via an in-memory cache. Tasks 6.1, 6.2 and 6.3 all consume run results, so this blocks Phase 6.
 **Inputs:** `qdrainage/model/gpkg.py` (schema v4), `qdrainage/model/run_orchestration.py` (`persist_run`), `qdrainage/hydrology/results.py` (`RunResult`, `CatchmentEventResult`), `qdrainage/gui/results/container.py` (currently caches runs in memory).
 **Work:** Add a `catchment_results` table (`run_id` FK, `catchment_id`, `return_period_yr`, `peak_cumecs`, plus the per-event scalars `CatchmentEventResult` carries — tc_minutes, tc_floored, rainfall depth/intensity, runoff depth, and the approximation flag on Rational hydrographs). Bump the schema version and add a migration through the existing `MIGRATIONS` framework. Persist it inside `persist_run`'s **existing single transaction** so cancellation stays atomic. Add `read_run_result(run_id)` rebuilding a full `RunResult` from disk, and switch the results tabs from their in-memory cache to reading runs through it.
@@ -344,7 +344,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 
 ## Phase 6 — Controls, reporting, ship
 
-### Task 6.1 [model: claude-sonnet-5 | effort: high]
+### Task 6.1 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-10
 **Context:** v1 ships a live connectivity model with summation and preliminary storage, but **no routing**. The storage figure uses the TR-55 §6 ratio method specifically because the Modified Rational storage method requires a duration sweep that was deferred to v2 — evaluating it at a single non-critical duration would undersize storage, which is wrong in the unsafe direction and looks authoritative.
 **Inputs:** `hydrographs.py` (1.4), `storage.py` stub (1.1), `sw_controls`/`connections` schema (2.1), run results (5.2).
 **Work:** Implement control connectivity in the GUI: place a control (point) with a **type enum** (pond, tank, swale, permeable pavement, soakaway, bioretention — stored but not driving geometry in v1), link catchments to it via the `connections` table, and attach a **user-supplied depth–area table** (typed or CSV-imported) stored as JSON. On run, superpose all inflow hydrographs at each control with time alignment and report total inflow volume and peak. Implement `storage.py` with the **TR-55 §6 `Vs/Vr` vs `qo/qi` ratio method** and label every storage output "preliminary sizing — TR-55 §6". Label the Controls tab plainly: **"inflow only — no attenuation modelled"**.
@@ -353,7 +353,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** `pytest tests/test_storage.py` passes against a TR-55 Chapter 6 worked example cited in a comment, to within 5%; linking three catchments to one pond produces a summed inflow hydrograph whose peak is ≤ the sum of the individual peaks and whose volume equals their sum within 1%; the Controls tab displays the no-attenuation label and the "preliminary sizing" qualifier.
 **Depends on:** 1.4, 2.1, 5.2, 5.4
 
-### Task 6.2 [model: claude-sonnet-5 | effort: high]
+### Task 6.2 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-10
 **Context:** The user chose a QGIS Print Layout PDF report over a self-contained HTML report. It is the closest thing to what commercial packages produce and the most work; CSV export (5.5) remains the baseline that always works.
 **Inputs:** Run results (5.2), the results tabs (5.4), the plotting factory (5.3).
 **Work:** Ship a `QgsPrintLayout` template under `resources/layouts/` composing a `QgsLayoutItemMap` of the catchments styled by peak flow, a `QgsLayoutItemAttributeTable` bound to the catchment-parameters and peak-flow tables, a `QgsLayoutItemPicture` carrying a rendered hydrograph PNG, and a text block listing the scenario's assumptions. Implement report generation: render the hydrograph to a temporary PNG, load the template, populate it, and export via `QgsLayoutExporter.exportToPdf`. If matplotlib is unavailable, omit the plot frame and note that in the report rather than failing. See Open questions on whether to add a `QgsLayoutAtlas` per-catchment sheet — implement the summary sheet with an Atlas toggle unless told otherwise.
@@ -362,7 +362,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** Generating a report on the example dataset writes a PDF containing the map, a populated attribute table and the assumptions block; the PDF's table values match the Summary tab; with matplotlib unavailable the PDF still generates, minus the plot, with a note in place of it.
 **Depends on:** 5.2, 5.3, 5.4
 
-### Task 6.3 [model: claude-sonnet-5 | effort: high]
+### Task 6.3 [model: claude-sonnet-5 | effort: high] ✅ done 2026-08-10
 **Context:** The Phase 1 unit tests cover the hydrology; nothing yet covers the QGIS plumbing — layer creation, Processing registration, GeoPackage round-trips through OGR. Those break in different ways and need their own harness.
 **Inputs:** The full plugin; `.github/workflows/test.yml` (0.2).
 **Work:** Add `pytest-qgis` integration tests covering: the provider registers and lists all algorithms; each Processing algorithm runs headlessly on the example dataset and produces the expected output layer; the model GeoPackage round-trips a full model through QGIS layer APIs; the geographic-CRS block fires. Add a CI job running these on the official `qgis/qgis:release-3_40` Docker image. Build the shipped **example dataset** (a small synthetic DEM, two catchments, one IDF CSV, one control) under `qdrainage/resources/example/` and use it as both the regression fixture and the tutorial data.
@@ -371,7 +371,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** `pytest tests/integration/` passes inside the QGIS Docker image; the CI job is green on a push; deleting an algorithm from the provider makes the registration test fail.
 **Depends on:** 5.2, 6.1
 
-### Task 6.4 [model: claude-haiku-4-5 | effort: low]
+### Task 6.4 [model: claude-haiku-4-5 | effort: low] ✅ done 2026-08-10
 **Context:** Release mechanics are mechanical and well-specified: build a ZIP with the right layout, attach it to a GitHub release on tag. Manual zip-and-upload is exactly the friction that stops people shipping patches.
 **Inputs:** The complete plugin; `metadata.txt` (0.1).
 **Work:** Create `.github/workflows/release.yml` triggering on tags matching `v*`, building a plugin ZIP whose single top-level directory is `qdrainage/` (excluding `tests/`, `.github/`, `plans/`, `docs/`, and `__pycache__`), verifying `metadata.txt` `version` matches the tag, and attaching the ZIP to a GitHub release. Write `docs/releasing.md` covering the tag-and-push flow and the **manual** first-time plugins.qgis.org upload steps (create an account, upload the ZIP, note that first upload requires moderator approval and that the plugin name must be unique).
@@ -380,7 +380,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** The workflow file parses as valid YAML and its build step, run locally, produces a ZIP whose root contains exactly one directory `qdrainage/` with `metadata.txt` inside it; a tag/version mismatch fails the version-check step.
 **Depends on:** 6.3
 
-### Task 6.5 [model: claude-haiku-4-5 | effort: low] [P]
+### Task 6.5 [model: claude-haiku-4-5 | effort: low] [P] ✅ done 2026-08-10
 **Context:** GPLv3's §15–16 warranty disclaimer is a legal statement, not a professional one. A tool that outputs design flows needs an explicit professional-use statement wherever results leave the plugin.
 **Inputs:** The About dialog, README, export paths (5.5), report generation (6.2).
 **Work:** Write the professional-use statement — "QDrainage is a calculation aid, not a design authority. All results must be reviewed and verified by a qualified engineer against the applicable local drainage standard." — and place it verbatim in the README, the plugin's About dialog, the footer of every generated PDF report, and the header comments of every CSV export. Write `docs/index.md` as the GitHub Pages landing page linking the validation document, the lookup-tables page, and a getting-started walkthrough using the shipped example dataset.
@@ -389,7 +389,7 @@ Proves the QGIS plumbing end-to-end before the expensive modules land.
 **Acceptance:** `grep -rl "calculation aid, not a design authority" README.md qdrainage/ docs/` returns at least three files; a generated PDF contains the sentence in its footer; a generated CSV contains it in a header comment.
 **Depends on:** 5.5, 6.2
 
-### Task 6.6 [model: claude-opus-5 | effort: high]
+### Task 6.6 [model: claude-opus-5 | effort: high] ✅ done 2026-08-10
 **Context:** Final correctness pass before the first public release. Routed to Opus because it is a cross-cutting review requiring judgment about whether the implementation actually honours the settled design — not a mechanical checklist, and the one place where a silent unit or CRS error would ship to users sizing real infrastructure.
 **Inputs:** The complete repository at the end of Phase 6.
 **Work:** Review the whole plugin against the settled design and report findings ranked by severity. Specifically verify: **the SCS 24-hour distribution ordinates in `qdrainage/resources/scs_24hr_distributions.csv` have been replaced with a verified transcription of TR-55 Appendix B / NEH-630 Ch. 4 (see the carried defect on task 1.3) — this is a release blocker, not a nice-to-have**; no QGIS import has crept into `hydrology/` or `terrain/`; every imperial-native formula converts at the function boundary rather than using a transcribed metric constant; the geographic-CRS block fires on every entry point that computes area, slope or length; the DEM vertical-unit setting is honoured everywhere slope is derived; `params_stale` is set on every path that invalidates derived parameters; the `Ia` ratio, AMC state and PRF actually flow from the scenario into the computation rather than being read from a default; `float32`/`uint8` dtypes survive the round trip through GDAL; no `.qrc` or `pyrcc` usage exists; every user-facing string is `tr()`-wrapped; and the validation document regenerates clean. Fix what is unambiguously broken; report anything requiring a design decision rather than deciding it.

@@ -33,3 +33,40 @@ jobs:
         run: |
           python scripts/build_validation_doc.py
           git diff --exit-code docs/validation.md
+
+      - name: Regenerate example dataset and check for drift
+        run: |
+          python scripts/build_example_dataset.py
+          git diff --exit-code qdrainage/resources/example/
+
+  integration:
+    # Runs tests/integration/ against a real QGIS install -- everything
+    # under qdrainage/provider, qdrainage/gui and qdrainage/io that imports
+    # qgis.core at module level, and therefore cannot be exercised by the
+    # bare-Python `test` job above. tests/integration/conftest.py's
+    # pytest.importorskip("qgis") guard means this suite is skipped
+    # (not an error) on any runner without QGIS -- this job is the only
+    # place it actually runs.
+    runs-on: ubuntu-latest
+    container:
+      image: qgis/qgis:release-3_40
+    env:
+      # pytest-qgis initialises a real QgsApplication; there is no X
+      # display inside this container, so Qt must render offscreen.
+      QT_QPA_PLATFORM: offscreen
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the plugin's test dependencies
+        run: |
+          # A virtualenv with --system-site-packages inherits the qgis/
+          # PyQt/osgeo bindings baked into this image's system Python,
+          # while still letting pip install pytest/pytest-qgis without
+          # touching (or being blocked by) the system Python environment.
+          python3 -m venv --system-site-packages /tmp/qdrainage-test-venv
+          /tmp/qdrainage-test-venv/bin/python -m pip install --upgrade pip
+          /tmp/qdrainage-test-venv/bin/python -m pip install pytest pytest-qgis numpy
+
+      - name: Run QGIS integration tests
+        run: /tmp/qdrainage-test-venv/bin/python -m pytest tests/integration -v

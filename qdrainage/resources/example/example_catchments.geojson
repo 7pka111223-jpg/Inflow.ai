@@ -1,0 +1,88 @@
+{
+  "crs": {
+    "properties": {
+      "name": "urn:ogc:def:crs:EPSG::32636"
+    },
+    "type": "name"
+  },
+  "features": [
+    {
+      "geometry": {
+        "coordinates": [
+          [
+            [
+              500000.0,
+              4000000.0
+            ],
+            [
+              500200.0,
+              4000000.0
+            ],
+            [
+              500200.0,
+              4000400.0
+            ],
+            [
+              500000.0,
+              4000400.0
+            ],
+            [
+              500000.0,
+              4000000.0
+            ]
+          ]
+        ],
+        "type": "Polygon"
+      },
+      "properties": {
+        "cn": 70.0,
+        "id": "example-catchment-left",
+        "name": "Left sub-catchment",
+        "outlet_x": 500100.0,
+        "outlet_y": 4000000.0,
+        "runoff_coefficient": 0.45
+      },
+      "type": "Feature"
+    },
+    {
+      "geometry": {
+        "coordinates": [
+          [
+            [
+              500200.0,
+              4000000.0
+            ],
+            [
+              500400.0,
+              4000000.0
+            ],
+            [
+              500400.0,
+              4000400.0
+            ],
+            [
+              500200.0,
+              4000400.0
+            ],
+            [
+              500200.0,
+              4000000.0
+            ]
+          ]
+        ],
+        "type": "Polygon"
+      },
+      "properties": {
+        "cn": 80.0,
+        "id": "example-catchment-right",
+        "name": "Right sub-catchment",
+        "outlet_x": 500300.0,
+        "outlet_y": 4000000.0,
+        "runoff_coefficient": 0.65
+      },
+      "type": "Feature"
+    }
+  ],
+  "name": "example_catchments",
+  "type": "FeatureCollection"
+}

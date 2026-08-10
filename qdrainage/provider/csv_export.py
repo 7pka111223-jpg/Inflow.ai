@@ -34,7 +34,12 @@ from qdrainage.io.csv_export import (
     hydrograph_csv,
     peak_flows_summary_csv,
 )
-from qdrainage.model.gpkg import ModelError, ModelGeoPackage, SchemaVersionError
+from qdrainage.model.gpkg import (
+    IncompleteRunError,
+    ModelError,
+    ModelGeoPackage,
+    SchemaVersionError,
+)
 
 __all__ = ["ExportRunAsCSVAlgorithm"]
 
@@ -134,43 +139,60 @@ class ExportRunAsCSVAlgorithm(QgsProcessingAlgorithm):
     ) -> Dict[str, Any]:
         """Execute the export."""
         try:
-            # Open the model.
+            # Open the model. ModelGeoPackage is never constructed directly
+            # (see its module docstring) -- .open() is the only supported
+            # entry point for an existing file, exactly as every other
+            # QDrainage algorithm that reads a model does.
             model_path = self.parameterAsFile(parameters, self.MODEL, context)
-            model = ModelGeoPackage(model_path)
-
-            # Read the run and scenario.
-            run_id = self.parameterAsString(parameters, self.RUN_ID, context)
             try:
-                run_result, scenario = model.read_run(run_id)
+                model = ModelGeoPackage.open(model_path)
             except (ModelError, SchemaVersionError) as e:
-                raise QgsProcessingException(self.tr("Cannot read run: {0}").format(str(e)))
-
-            # Determine export type and format.
-            export_type_index = self.parameterAsEnum(
-                parameters, self.EXPORT_TYPE, context
-            )
-            export_type = EXPORT_TYPES[export_type_index]
-
-            if export_type == "Peak flows summary matrix":
-                csv_text = peak_flows_summary_csv(run_result, scenario)
-            elif export_type == "Selected hydrograph":
-                catchment_id = self.parameterAsString(
-                    parameters, self.CATCHMENT_ID, context
+                raise QgsProcessingException(
+                    self.tr("Cannot open model GeoPackage '{0}': {1}").format(model_path, e)
                 )
-                return_period_str = self.parameterAsString(
-                    parameters, self.RETURN_PERIOD, context
-                )
+
+            try:
+                # Read the run and scenario. read_run_result rebuilds the
+                # full RunResult (scalar peaks and hydrographs) from disk;
+                # the scenario used is carried on it as .scenario, so there
+                # is exactly one read here, not two out-of-sync ones.
+                run_id = self.parameterAsString(parameters, self.RUN_ID, context)
                 try:
-                    return_period_yr = float(return_period_str)
-                    csv_text = hydrograph_csv(
-                        run_result, catchment_id, return_period_yr, scenario
-                    )
-                except (ValueError, KeyError) as e:
+                    run_result = model.read_run_result(run_id)
+                    scenario = run_result.scenario
+                except (KeyError, IncompleteRunError) as e:
                     raise QgsProcessingException(
-                        self.tr("Cannot export hydrograph: {0}").format(str(e))
+                        self.tr("Cannot read run: {0}").format(str(e))
                     )
-            else:  # "All hydrographs"
-                csv_text = all_hydrographs_csv(run_result, scenario)
+
+                # Determine export type and format.
+                export_type_index = self.parameterAsEnum(
+                    parameters, self.EXPORT_TYPE, context
+                )
+                export_type = EXPORT_TYPES[export_type_index]
+
+                if export_type == "Peak flows summary matrix":
+                    csv_text = peak_flows_summary_csv(run_result, scenario)
+                elif export_type == "Selected hydrograph":
+                    catchment_id = self.parameterAsString(
+                        parameters, self.CATCHMENT_ID, context
+                    )
+                    return_period_str = self.parameterAsString(
+                        parameters, self.RETURN_PERIOD, context
+                    )
+                    try:
+                        return_period_yr = float(return_period_str)
+                        csv_text = hydrograph_csv(
+                            run_result, catchment_id, return_period_yr, scenario
+                        )
+                    except (ValueError, KeyError) as e:
+                        raise QgsProcessingException(
+                            self.tr("Cannot export hydrograph: {0}").format(str(e))
+                        )
+                else:  # "All hydrographs"
+                    csv_text = all_hydrographs_csv(run_result, scenario)
+            finally:
+                model.close()
 
             # Write to file.
             output_file = self.parameterAsFile(parameters, self.OUTPUT_FILE, context)

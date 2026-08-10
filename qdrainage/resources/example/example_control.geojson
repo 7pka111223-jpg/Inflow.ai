@@ -1,0 +1,27 @@
+{
+  "crs": {
+    "properties": {
+      "name": "urn:ogc:def:crs:EPSG::32636"
+    },
+    "type": "name"
+  },
+  "features": [
+    {
+      "geometry": {
+        "coordinates": [
+          500200.0,
+          3999980.0
+        ],
+        "type": "Point"
+      },
+      "properties": {
+        "control_type": "pond",
+        "id": "example-control-pond",
+        "name": "Downstream detention pond"
+      },
+      "type": "Feature"
+    }
+  ],
+  "name": "example_control",
+  "type": "FeatureCollection"
+}

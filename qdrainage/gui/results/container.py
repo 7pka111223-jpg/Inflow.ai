@@ -169,6 +169,11 @@ class ResultsTabsWidget(QWidget):
         # selected run -- connectivity (sw_controls/connections) lives in
         # the model and can change independently of which run is selected.
         self._controls_tab.set_model(model)
+        # The Summary tab (task 6.2) needs the model too, so "Generate
+        # Report (PDF)..." can re-read the run through
+        # qdrainage.io.report.generate_report and locate the catchments
+        # layer via ModelGeoPackage.path.
+        self._summary_tab.set_model(model)
 
     def set_controls_model(self, model: Optional[ModelGeoPackage]) -> None:
         """Refresh the Controls tab's view of connectivity without touching

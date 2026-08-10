@@ -1,0 +1,38 @@
+<!DOCTYPE Layout>
+<!--
+QDrainage report layout template (task 6.2).
+
+UNVERIFIED: this environment has no QGIS installed, so this file has never
+been loaded into a real QgsPrintLayout and confirmed to parse; see
+qdrainage/io/report.py's module docstring, "The .qpt is XML this
+environment cannot validate". It is deliberately minimal: page size and
+orientation only, no items. Every report item (the map, the attribute
+table, the hydrograph picture, the assumptions label) is instead built and
+positioned in Python, inside qdrainage.io.report.generate_report, because
+that was simpler to get right than hand-authoring the layout XML for four
+different item types with no way to check the result here.
+
+qdrainage.io.report._try_load_template() loads this file best-effort: if
+QGIS cannot parse it for any reason, generate_report() falls back to
+QgsPrintLayout.initializeDefaults() (a well-documented QGIS default A4
+page) rather than failing the whole report over a template problem.
+
+This file exists so a user can open it directly in QGIS Layout Designer
+and use it as a starting point; this plugin's own UI does not expose
+template editing (see the task's scope fence). If QGIS rewrites this file
+on save (as Layout Designer always does), the rewritten version is exactly
+as valid a template as this one, since generate_report() only relies on it
+for page size/orientation and tolerates it failing to load at all.
+-->
+<Layout name="QDrainage Report" units="mm" maxPageWidth="0">
+  <PageCollection>
+    <LayoutItem type="page" position="0,0,mm" size="297,210,mm" zValue="0" visibility="1" id="" uuid="{qdrainage-report-page-0001}">
+      <PageSize width="297" height="210" orientation="Landscape" units="mm"/>
+    </LayoutItem>
+  </PageCollection>
+  <CustomProperties>
+    <Option type="Map">
+      <Option type="QString" name="qdrainage_report_template_version" value="1"/>
+    </Option>
+  </CustomProperties>
+</Layout>

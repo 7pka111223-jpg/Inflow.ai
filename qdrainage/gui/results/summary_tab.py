@@ -21,6 +21,22 @@ Clipboard" calls :func:`~qdrainage.gui.results.summary_matrix.summary_matrix_to_
 ``QApplication.clipboard().setText(...)``. No CSV or TSV formatting logic
 lives in this module.
 
+Print Layout PDF report wiring (task 6.2)
+-------------------------------------------
+"Generate Report (PDF)..." calls
+:func:`~qdrainage.io.report.generate_report` (task 6.2) with the currently
+selected run and this model's catchments layer, found via
+:func:`~qdrainage.io.report.find_catchments_layer` -- exactly like the two
+export buttons above, no report-building logic lives in this module. The
+"Atlas: one PDF per catchment" checkbox is the resolved open question from
+the task: a single summary sheet by default, this checkbox switches to one
+detail sheet per catchment instead. :meth:`set_model` (called by
+:class:`~qdrainage.gui.results.container.ResultsTabsWidget` whenever the
+open model changes, mirroring the Controls tab) is what makes the model --
+and, through :attr:`~qdrainage.model.gpkg.ModelGeoPackage.path`, the
+catchments layer -- available to that button; this tab held no reference to
+the open model before task 6.2.
+
 **Not exercised by this repository's test suite** -- this module imports
 ``qgis.PyQt.QtWidgets`` at module level and so cannot be imported in the
 QGIS-free environment this task was built in. See the task's reporting
@@ -31,9 +47,11 @@ from __future__ import annotations
 
 from typing import Optional
 
+from qgis.core import QgsProject
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -47,6 +65,8 @@ from qgis.PyQt.QtWidgets import (
 
 from ...hydrology.results import RunResult
 from ...io.csv_export import peak_flows_summary_csv
+from ...io.report import NoRunsError, ReportError, find_catchments_layer, generate_report
+from ...model.gpkg import ModelGeoPackage
 from .summary_matrix import SummaryMatrix, build_summary_matrix, summary_matrix_to_tsv
 
 __all__ = ["SummaryTabWidget"]
@@ -63,6 +83,7 @@ class SummaryTabWidget(QWidget):
         super().__init__(parent)
         self._run_result: Optional[RunResult] = None
         self._matrix: Optional[SummaryMatrix] = None
+        self._model: Optional[ModelGeoPackage] = None
 
         layout = QVBoxLayout(self)
 
@@ -93,11 +114,44 @@ class SummaryTabWidget(QWidget):
         button_row.addWidget(copy_button)
         layout.addLayout(button_row)
 
+        report_row = QHBoxLayout()
+        report_button = QPushButton(self.tr("Generate Report (PDF)..."), self)
+        report_button.setToolTip(
+            self.tr(
+                "Print Layout PDF report: a map of the catchments styled by "
+                "peak flow, the catchment parameters and peak-flow table, "
+                "the hydrograph plot, and this run's assumptions."
+            )
+        )
+        report_button.clicked.connect(self._on_generate_report_clicked)
+        report_row.addWidget(report_button)
+
+        self._atlas_checkbox = QCheckBox(self.tr("Atlas: one PDF per catchment"), self)
+        self._atlas_checkbox.setToolTip(
+            self.tr(
+                "Off (default): one summary sheet. On: one detail sheet per "
+                "catchment, same content, the map zoomed to that catchment."
+            )
+        )
+        report_row.addWidget(self._atlas_checkbox)
+        layout.addLayout(report_row)
+
         self.clear()
 
     # ------------------------------------------------------------------
     # Public surface
     # ------------------------------------------------------------------
+
+    def set_model(self, model: Optional[ModelGeoPackage]) -> None:
+        """Point this tab at a (newly opened) model, or ``None`` when none
+        is open. "Generate Report (PDF)..." needs the model to read the
+        run's scenario/results back through
+        :func:`~qdrainage.io.report.generate_report` and to locate the
+        catchments layer via
+        :attr:`~qdrainage.model.gpkg.ModelGeoPackage.path`; call this
+        whenever the open model changes, mirroring
+        :meth:`~qdrainage.gui.results.controls_tab.ControlsTabWidget.set_model`."""
+        self._model = model
 
     def set_run_result(self, run_result: Optional[RunResult]) -> None:
         """Show one run's peak-flow matrix, or :meth:`clear` for ``None``."""
@@ -169,3 +223,55 @@ class SummaryTabWidget(QWidget):
         if self._matrix is None:
             return
         QApplication.clipboard().setText(summary_matrix_to_tsv(self._matrix))
+
+    # ------------------------------------------------------------------
+    # Print Layout PDF report (task 6.2 wiring)
+    # ------------------------------------------------------------------
+
+    def _on_generate_report_clicked(self) -> None:
+        if self._run_result is None or self._model is None:
+            QMessageBox.warning(
+                self,
+                self.tr("Generate Report"),
+                self.tr("Open a model and select a run first."),
+            )
+            return
+
+        path, _filter = QFileDialog.getSaveFileName(
+            self, self.tr("Generate Report"), "", self.tr("PDF files (*.pdf)")
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+
+        # Never re-styles or otherwise mutates the live project layer --
+        # generate_report() makes an independent in-memory copy internally
+        # (see qdrainage.io.report._apply_peak_flow_style). None here (no
+        # matching layer in the project) is handled by generate_report()
+        # itself, degrading to a text-only fallback table rather than
+        # failing -- see its docstring.
+        catchments_layer = find_catchments_layer(QgsProject.instance(), self._model.path)
+
+        try:
+            written_paths = generate_report(
+                self._model,
+                run_id=self._run_result.run_id,
+                output_path=path,
+                catchments_layer=catchments_layer,
+                atlas=self._atlas_checkbox.isChecked(),
+            )
+        except NoRunsError as exc:
+            QMessageBox.warning(self, self.tr("Generate Report"), str(exc))
+            return
+        except ReportError as exc:
+            QMessageBox.critical(self, self.tr("Generate Report"), str(exc))
+            return
+
+        QMessageBox.information(
+            self,
+            self.tr("Generate Report"),
+            self.tr("Wrote {0} PDF file(s):\n{1}").format(
+                len(written_paths), "\n".join(written_paths)
+            ),
+        )

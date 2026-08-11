@@ -98,6 +98,63 @@ class TcMethod(str, Enum):
     USER_DEFINED = "user_defined"
     """A value typed or measured by the user; no formula is evaluated."""
 
+    AUTO_BY_AREA = "auto_by_area"
+    """Pick per catchment by area: Kirpich below the threshold, SCS lag above.
+
+    Never the method of a stored *result* -- :func:`resolve_tc_method_by_area`
+    turns it into a concrete method before any formula is evaluated, and
+    :attr:`TcResult.method` always records the concrete one that actually ran.
+    A scenario may hold this value; a catchment's ``tc_method`` column may not.
+    """
+
+
+AUTO_TC_AREA_THRESHOLD_KM2 = 0.8
+"""Catchment area at which :attr:`TcMethod.AUTO_BY_AREA` switches method, km2.
+
+Kirpich was derived on small agricultural basins (Kirpich 1940 used
+watersheds of roughly 0.4-45 ha in Tennessee) and is routinely applied well
+past that range; the SCS lag equation is the more defensible choice as area
+grows. This 0.8 km2 (80 ha) split is a **practice convention, not a value
+published in either source**, so it is exposed as a parameter rather than
+hardcoded, and the resolved method is recorded per catchment so a reviewer
+can always see which formula produced a given number.
+"""
+
+
+def resolve_tc_method_by_area(
+    area_m2: float,
+    threshold_km2: float = AUTO_TC_AREA_THRESHOLD_KM2,
+) -> TcMethod:
+    """Choose Kirpich or SCS lag for one catchment's area.
+
+    Args:
+        area_m2: Planimetric catchment area, square metres.
+        threshold_km2: Area at or above which SCS lag is chosen, km2.
+
+    Returns:
+        :attr:`TcMethod.KIRPICH` below the threshold, :attr:`TcMethod.SCS_LAG`
+        at or above it. The boundary is inclusive-upward so a catchment of
+        exactly the threshold area gets the large-basin method.
+
+    Raises:
+        InvalidParameterError: If ``area_m2`` is not positive or
+            ``threshold_km2`` is not positive.
+    """
+    if area_m2 <= 0.0:
+        raise InvalidParameterError(
+            "resolve_tc_method_by_area: area_m2 must be positive, got "
+            "{0!r}".format(area_m2)
+        )
+    if threshold_km2 <= 0.0:
+        raise InvalidParameterError(
+            "resolve_tc_method_by_area: threshold_km2 must be positive, got "
+            "{0!r}".format(threshold_km2)
+        )
+    area_km2 = area_m2 / 1_000_000.0
+    if area_km2 >= threshold_km2:
+        return TcMethod.SCS_LAG
+    return TcMethod.KIRPICH
+
 
 class ShallowFlowSurface(str, Enum):
     """Surface class for the TR-55 shallow-concentrated flow velocity relation."""
@@ -233,6 +290,26 @@ class TcResult:
 
     notes: Tuple[str, ...] = ()
     """Untranslated diagnostic strings, e.g. why a method returned ``None``."""
+
+    requested_method: Optional[TcMethod] = None
+    """What the scenario asked for, when that differs from :attr:`method`.
+
+    Only set for :attr:`TcMethod.AUTO_BY_AREA`, where :attr:`method` records
+    the concrete formula that ran and this records that the choice was
+    automatic. ``None`` means the caller asked for the method that ran.
+    """
+
+    auto_threshold_km2: Optional[float] = None
+    """The area threshold used to resolve an automatic choice, km2.
+
+    ``None`` unless :attr:`requested_method` is :attr:`TcMethod.AUTO_BY_AREA`.
+    Recorded so a stored result stays interpretable if the default changes.
+    """
+
+    @property
+    def was_auto_selected(self) -> bool:
+        """``True`` if the method was chosen by area rather than named."""
+        return self.requested_method is TcMethod.AUTO_BY_AREA
 
 
 def kirpich_tc_minutes(longest_flow_path_m: float, path_slope: float) -> float:
@@ -576,6 +653,8 @@ def time_of_concentration(
     tr55_flow_path: Optional[TR55FlowPath] = None,
     user_tc_minutes: Optional[float] = None,
     min_tc_minutes: float = DEFAULT_MIN_TC_MINUTES,
+    area_m2: Optional[float] = None,
+    auto_threshold_km2: float = AUTO_TC_AREA_THRESHOLD_KM2,
 ) -> TcResult:
     """Compute Tc by every available method and select one.
 
@@ -594,6 +673,10 @@ def time_of_concentration(
         user_tc_minutes: A user-supplied Tc in minutes. Required for
             :attr:`TcMethod.USER_DEFINED`.
         min_tc_minutes: Floor applied after selection, minutes.
+        area_m2: Planimetric catchment area, square metres. Required only for
+            :attr:`TcMethod.AUTO_BY_AREA`, which needs it to choose.
+        auto_threshold_km2: Area at or above which :attr:`TcMethod.AUTO_BY_AREA`
+            selects SCS lag rather than Kirpich, km2.
 
     Returns:
         A :class:`TcResult` holding the selected value, the unclamped value, the
@@ -604,6 +687,23 @@ def time_of_concentration(
             Missing inputs for the non-selected methods only produce ``None``
             entries in :attr:`TcResult.by_method` plus a note.
     """
+    # Resolve an automatic choice to a concrete formula before anything is
+    # evaluated, so every downstream consumer -- the stored tc_method column,
+    # the assumptions strip, the CSV header -- sees the formula that actually
+    # ran rather than the word "auto". requested_method preserves the fact
+    # that it was chosen for the user.
+    requested_method: Optional[TcMethod] = None
+    resolved_threshold: Optional[float] = None
+    if method is TcMethod.AUTO_BY_AREA:
+        if area_m2 is None:
+            raise InsufficientDataError(
+                "time_of_concentration: method 'auto_by_area' needs area_m2 "
+                "to choose between Kirpich and SCS lag"
+            )
+        requested_method = TcMethod.AUTO_BY_AREA
+        resolved_threshold = auto_threshold_km2
+        method = resolve_tc_method_by_area(area_m2, auto_threshold_km2)
+
     by_method: Dict[TcMethod, Optional[float]] = {}
     notes: List[str] = []
 
@@ -626,6 +726,25 @@ def time_of_concentration(
             notes.append(note)
 
     raw_tc_minutes = by_method.get(method)
+
+    # An automatic choice must not fail merely because the method it picked
+    # lacks an input the other one does not need -- SCS lag needs a curve
+    # number, and a large catchment may not have one assigned yet. Fall back
+    # to the other formula and say so in the notes, rather than raising on a
+    # choice the user did not make by hand.
+    if raw_tc_minutes is None and requested_method is TcMethod.AUTO_BY_AREA:
+        fallback = (
+            TcMethod.KIRPICH if method is TcMethod.SCS_LAG else TcMethod.SCS_LAG
+        )
+        fallback_value = by_method.get(fallback)
+        if fallback_value is not None:
+            notes.append(
+                "auto_by_area chose {0} by area but its inputs were missing; "
+                "used {1} instead".format(method.value, fallback.value)
+            )
+            method = fallback
+            raw_tc_minutes = fallback_value
+
     if raw_tc_minutes is None:
         raise InsufficientDataError(
             "time_of_concentration: required inputs for method {0!r} are "
@@ -642,6 +761,8 @@ def time_of_concentration(
         min_tc_minutes=min_tc_minutes,
         by_method=by_method,
         notes=tuple(notes),
+        requested_method=requested_method,
+        auto_threshold_km2=resolved_threshold,
     )
 
 

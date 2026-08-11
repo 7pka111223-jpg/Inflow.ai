@@ -224,7 +224,12 @@ from ..hydrology.catchment import Catchment, Point2D
 from ..hydrology.errors import InsufficientDataError
 from ..hydrology.losses import CN_MAX, CN_MIN
 from ..hydrology.results import RunResult
-from ..hydrology.tc import DEFAULT_MIN_TC_MINUTES, TcMethod, time_of_concentration
+from ..hydrology.tc import (
+    AUTO_TC_AREA_THRESHOLD_KM2,
+    DEFAULT_MIN_TC_MINUTES,
+    TcMethod,
+    time_of_concentration,
+)
 from ..model.gpkg import (
     ConnectionEndpointType,
     ControlType,
@@ -706,14 +711,26 @@ class QDrainageDock(QDockWidget):
         self._tc_method_combo = QComboBox(group)
         self._tc_method_combo.addItem(self.tr("Kirpich"), TcMethod.KIRPICH)
         self._tc_method_combo.addItem(self.tr("SCS lag"), TcMethod.SCS_LAG)
+        self._tc_method_combo.addItem(
+            self.tr("Auto by area (Kirpich < {0:g} km2, SCS lag above)").format(
+                AUTO_TC_AREA_THRESHOLD_KM2
+            ),
+            TcMethod.AUTO_BY_AREA,
+        )
         self._tc_method_combo.setToolTip(
             self.tr(
                 "Every method is still computed and stored for side-by-side "
                 "comparison; this only picks which one becomes the "
                 "catchment's selected Tc. SCS lag needs a curve number -- "
                 "if none is assigned yet, Kirpich is used instead for that "
-                "catchment."
-            )
+                "catchment.\n\n"
+                "Auto by area picks per catchment: Kirpich below "
+                "{0:g} km2, SCS lag at or above it. Each catchment stores "
+                "the formula that actually ran, not the word 'auto', so a "
+                "reviewer can always see which equation produced a number. "
+                "The threshold is a practice convention, not a value "
+                "published in either source."
+            ).format(AUTO_TC_AREA_THRESHOLD_KM2)
         )
         tc_row.addWidget(self._tc_method_combo)
         layout.addLayout(tc_row)
@@ -2430,6 +2447,9 @@ class QDrainageDock(QDockWidget):
                 path_slope=bundle.path_slope_1085,
                 cn=catchment.cn,
                 min_tc_minutes=DEFAULT_MIN_TC_MINUTES,
+                # Only AUTO_BY_AREA reads this; passing it unconditionally
+                # keeps the call identical for every method.
+                area_m2=area_m2,
             )
         except InsufficientDataError:
             if selected_method != TcMethod.KIRPICH:

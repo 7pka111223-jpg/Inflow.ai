@@ -40,7 +40,7 @@ from .storms import (
     scs_type_curve_profile,
     uniform_profile,
 )
-from .tc import DEFAULT_MIN_TC_MINUTES, TcMethod
+from .tc import AUTO_TC_AREA_THRESHOLD_KM2, DEFAULT_MIN_TC_MINUTES, TcMethod
 from .units import minutes_to_hours
 
 __all__ = [
@@ -59,6 +59,7 @@ __all__ = [
 FINGERPRINT_FIELDS: Tuple[str, ...] = (
     "method",
     "tc_method",
+    "auto_tc_threshold_km2",
     "min_tc_minutes",
     "ia_formulation",
     "amc",
@@ -195,7 +196,19 @@ class Scenario:
 
     # --- time of concentration -------------------------------------------
     tc_method: TcMethod = TcMethod.KIRPICH
-    """Which Tc method is selected. Every method is still computed and shown."""
+    """Which Tc method is selected. Every method is still computed and shown.
+
+    :attr:`TcMethod.AUTO_BY_AREA` selects per catchment by area rather than
+    naming one formula; the concrete method that ran is recorded on each
+    catchment, never the word "auto".
+    """
+
+    auto_tc_threshold_km2: float = AUTO_TC_AREA_THRESHOLD_KM2
+    """Area at which :attr:`TcMethod.AUTO_BY_AREA` switches to SCS lag, km2.
+
+    Fingerprinted, because moving it moves every peak flow on catchments
+    that straddle it. Ignored when :attr:`tc_method` is not AUTO_BY_AREA.
+    """
 
     min_tc_minutes: float = DEFAULT_MIN_TC_MINUTES
     """Minimum-Tc floor, minutes. Clamping is reported, never silent."""
@@ -398,8 +411,19 @@ class Scenario:
             # a real defect: a user switching Rational to SCS saw an identical
             # assumptions strip beside completely different peak flows.
             "method: {0}".format(self.method.value),
+            # An automatic Tc choice spells out its rule rather than showing
+            # the bare word "auto". The strip exists so a reader can tell
+            # which assumptions produced the numbers beside it, and "auto"
+            # alone says nothing about which formula ran on which catchment.
             "Tc: {0} (floor {1:g} min)".format(
-                self.tc_method.value, self.min_tc_minutes
+                (
+                    "auto by area (Kirpich < {0:g} km2, SCS lag >= {0:g} km2)".format(
+                        self.auto_tc_threshold_km2
+                    )
+                    if self.tc_method is TcMethod.AUTO_BY_AREA
+                    else self.tc_method.value
+                ),
+                self.min_tc_minutes,
             ),
             "Ia = {0:.2f} S".format(ia_ratio(self.ia_formulation)),
             "{0} ({1})".format(amc_labels[self.amc], conversion),

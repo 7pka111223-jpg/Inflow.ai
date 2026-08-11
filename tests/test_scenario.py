@@ -101,6 +101,7 @@ def test_fingerprint_excludes_provenance_fields(excluded_field, new_value):
 _FIELD_MUTATIONS = {
     "method": HydrographMethod.RATIONAL,
     "tc_method": TcMethod.SCS_LAG,
+    "auto_tc_threshold_km2": 2.5,
     "min_tc_minutes": 10.0,
     "ia_formulation": IaFormulation.REVISED_0_05,
     "amc": AMCCondition.AMC_III,

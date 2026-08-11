@@ -125,6 +125,7 @@ from .storms import (
     validate_profile,
 )
 from .tc import (
+    AUTO_TC_AREA_THRESHOLD_KM2,
     DEFAULT_MIN_TC_MINUTES,
     ChannelSegment,
     ShallowConcentratedSegment,
@@ -136,6 +137,7 @@ from .tc import (
     apply_min_tc_floor,
     kirpich_tc_minutes,
     scs_lag_tc_minutes,
+    resolve_tc_method_by_area,
     time_of_concentration,
     tr55_tc_minutes,
 )
@@ -163,12 +165,14 @@ __all__ = [
     "Point2D",
     # time of concentration
     "TcMethod",
+    "resolve_tc_method_by_area",
     "TcResult",
     "TR55FlowPath",
     "SheetFlowSegment",
     "ShallowConcentratedSegment",
     "ShallowFlowSurface",
     "ChannelSegment",
+    "AUTO_TC_AREA_THRESHOLD_KM2",
     "DEFAULT_MIN_TC_MINUTES",
     "time_of_concentration",
     "kirpich_tc_minutes",

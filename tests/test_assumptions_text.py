@@ -200,6 +200,11 @@ _FIELD_OVERRIDES = {
 _FINGERPRINT_FIELDS_WITH_NO_DESCRIBE_LINE = (
     "user_profile_path",
     "extras",
+    # Rendered only when tc_method is AUTO_BY_AREA -- on this baseline
+    # (a named method) the threshold is genuinely inert, so it cannot move
+    # the text. That it *does* appear under AUTO_BY_AREA is pinned
+    # separately by test_auto_tc_threshold_appears_in_the_strip_under_auto.
+    "auto_tc_threshold_km2",
 )
 
 
@@ -228,6 +233,7 @@ def test_fingerprinted_fields_with_no_describe_line_do_not_move_the_strip(field_
     overrides = {
         "user_profile_path": "/tmp/profile.csv",
         "extras": {"note": "differs"},
+        "auto_tc_threshold_km2": 2.5,
     }
     changed = _scenario(**{field_name: overrides[field_name]})
 
@@ -241,3 +247,23 @@ def test_every_fingerprint_field_is_accounted_for():
     never silently left out of both."""
     covered = set(_FIELD_OVERRIDES) | set(_FINGERPRINT_FIELDS_WITH_NO_DESCRIBE_LINE)
     assert covered == set(FINGERPRINT_FIELDS)
+
+
+def test_auto_tc_threshold_appears_in_the_strip_under_auto():
+    """Under AUTO_BY_AREA the strip must spell the rule out, not say "auto".
+
+    The strip's whole purpose is letting a reader see which assumptions
+    produced the numbers beside it. "Tc: auto" would say nothing about
+    which formula ran on which catchment, so describe() renders the rule
+    and the threshold, and a changed threshold changes the text.
+    """
+    auto = _scenario(tc_method=TcMethod.AUTO_BY_AREA)
+    text = assumptions_strip_text(auto)
+
+    assert "auto by area" in text
+    assert "Kirpich" in text and "SCS lag" in text
+    assert "0.8 km2" in text
+
+    moved = _scenario(tc_method=TcMethod.AUTO_BY_AREA, auto_tc_threshold_km2=2.5)
+    assert assumptions_strip_text(moved) != text
+    assert "2.5 km2" in assumptions_strip_text(moved)

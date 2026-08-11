@@ -870,3 +870,119 @@ def test_unit_label_si_and_imperial():
     assert units.unit_label(units.Dimension.AREA, units.UnitSystem.IMPERIAL) == "acre"
     assert units.unit_label(units.Dimension.TIME, units.UnitSystem.SI) == "min"
     assert units.unit_label(units.Dimension.TIME, units.UnitSystem.IMPERIAL) == "min"
+
+
+# ---------------------------------------------------------------------------
+# TcMethod.AUTO_BY_AREA -- pick Kirpich or SCS lag per catchment by area
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_tc_method_by_area_below_threshold_is_kirpich():
+    """Analytic check: 0.5 km2 is below the 0.8 km2 default."""
+    assert tc.resolve_tc_method_by_area(500_000.0) is tc.TcMethod.KIRPICH
+
+
+def test_resolve_tc_method_by_area_above_threshold_is_scs_lag():
+    """Analytic check: 1.2 km2 is above the 0.8 km2 default."""
+    assert tc.resolve_tc_method_by_area(1_200_000.0) is tc.TcMethod.SCS_LAG
+
+
+def test_resolve_tc_method_by_area_boundary_is_inclusive_upward():
+    """Exactly 0.8 km2 takes the large-basin method.
+
+    Pinned because a boundary left to chance is the kind of thing that
+    silently differs between the UI and a Processing run.
+    """
+    assert tc.resolve_tc_method_by_area(800_000.0) is tc.TcMethod.SCS_LAG
+    assert tc.resolve_tc_method_by_area(799_999.0) is tc.TcMethod.KIRPICH
+
+
+def test_resolve_tc_method_by_area_honours_a_custom_threshold():
+    assert tc.resolve_tc_method_by_area(1_000_000.0, threshold_km2=2.0) is tc.TcMethod.KIRPICH
+    assert tc.resolve_tc_method_by_area(3_000_000.0, threshold_km2=2.0) is tc.TcMethod.SCS_LAG
+
+
+def test_resolve_tc_method_by_area_rejects_degenerate_inputs():
+    with pytest.raises(InvalidParameterError):
+        tc.resolve_tc_method_by_area(0.0)
+    with pytest.raises(InvalidParameterError):
+        tc.resolve_tc_method_by_area(-1.0)
+    with pytest.raises(InvalidParameterError):
+        tc.resolve_tc_method_by_area(1000.0, threshold_km2=0.0)
+
+
+def test_auto_by_area_records_the_concrete_method_that_ran():
+    """The stored method must be the formula, never the word "auto".
+
+    A catchment's tc_method column is what a reviewer reads to see which
+    equation produced a number; "auto" there would be useless.
+    """
+    small = tc.time_of_concentration(
+        method=tc.TcMethod.AUTO_BY_AREA,
+        longest_flow_path_m=800.0,
+        path_slope=0.02,
+        cn=75.0,
+        area_m2=400_000.0,
+    )
+    assert small.method is tc.TcMethod.KIRPICH
+    assert small.requested_method is tc.TcMethod.AUTO_BY_AREA
+    assert small.was_auto_selected is True
+    assert small.auto_threshold_km2 == pytest.approx(tc.AUTO_TC_AREA_THRESHOLD_KM2)
+
+    large = tc.time_of_concentration(
+        method=tc.TcMethod.AUTO_BY_AREA,
+        longest_flow_path_m=800.0,
+        path_slope=0.02,
+        cn=75.0,
+        area_m2=5_000_000.0,
+    )
+    assert large.method is tc.TcMethod.SCS_LAG
+    assert large.requested_method is tc.TcMethod.AUTO_BY_AREA
+
+
+def test_auto_by_area_result_equals_naming_the_method_directly():
+    """Auto must not change the arithmetic, only the choice."""
+    auto = tc.time_of_concentration(
+        method=tc.TcMethod.AUTO_BY_AREA,
+        longest_flow_path_m=800.0,
+        path_slope=0.02,
+        cn=75.0,
+        area_m2=400_000.0,
+    )
+    named = tc.time_of_concentration(
+        method=tc.TcMethod.KIRPICH,
+        longest_flow_path_m=800.0,
+        path_slope=0.02,
+        cn=75.0,
+    )
+    assert auto.tc_minutes == pytest.approx(named.tc_minutes)
+    assert auto.raw_tc_minutes == pytest.approx(named.raw_tc_minutes)
+
+
+def test_auto_by_area_without_area_raises_rather_than_guessing():
+    with pytest.raises(InsufficientDataError):
+        tc.time_of_concentration(
+            method=tc.TcMethod.AUTO_BY_AREA,
+            longest_flow_path_m=800.0,
+            path_slope=0.02,
+            cn=75.0,
+        )
+
+
+def test_auto_by_area_falls_back_when_the_chosen_method_lacks_inputs():
+    """A large catchment with no CN gets Kirpich and a note, not an error.
+
+    SCS lag needs a curve number. Raising here would block a workflow on a
+    choice the user did not make by hand, so the fallback is deliberate --
+    and it is recorded in notes so the substitution is never silent.
+    """
+    result = tc.time_of_concentration(
+        method=tc.TcMethod.AUTO_BY_AREA,
+        longest_flow_path_m=800.0,
+        path_slope=0.02,
+        cn=None,
+        area_m2=5_000_000.0,
+    )
+    assert result.method is tc.TcMethod.KIRPICH
+    assert result.requested_method is tc.TcMethod.AUTO_BY_AREA
+    assert any("auto_by_area chose" in note for note in result.notes)

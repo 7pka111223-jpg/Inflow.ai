@@ -458,6 +458,9 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
                 path_slope=bundle.path_slope_1085,
                 cn=catchment.cn,
                 min_tc_minutes=min_tc_minutes,
+                # Only AUTO_BY_AREA reads this; passing it unconditionally
+                # keeps the call identical for every method.
+                area_m2=area_m2,
             )
         except InsufficientDataError:
             if selected_method != TcMethod.KIRPICH:

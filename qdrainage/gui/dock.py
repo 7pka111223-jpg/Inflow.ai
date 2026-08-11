@@ -2335,6 +2335,7 @@ class QDrainageDock(QDockWidget):
 
         updated = 0
         skipped: List[str] = []
+        warnings: List[str] = []
         for catchment_id in catchment_ids:
             try:
                 catchment, rings = self._model.read_catchment(catchment_id)
@@ -2343,10 +2344,12 @@ class QDrainageDock(QDockWidget):
             if only_stale and not catchment.params_stale:
                 continue
             try:
-                self._derive_one_catchment(
+                warning = self._derive_one_catchment(
                     catchment, rings[0], elevation_array, direction_array, cellsize_x, cellsize_y
                 )
                 updated += 1
+                if warning is not None:
+                    warnings.append(warning)
             except (InvalidGridError, InvalidParameterError, TerrainError) as exc:
                 skipped.append(self.tr("{0}: {1}").format(catchment.name, exc))
 
@@ -2355,6 +2358,16 @@ class QDrainageDock(QDockWidget):
                 self.tr("Derive Parameters"),
                 self.tr("{0} catchment(s) could not be derived: {1}").format(
                     len(skipped), "; ".join(skipped)
+                ),
+                level=Qgis.Warning,
+            )
+        if warnings:
+            # Derived, but with something worth saying -- kept separate from
+            # `skipped` so "could not be derived" keeps meaning exactly that.
+            self.iface.messageBar().pushMessage(
+                self.tr("Derive Parameters"),
+                self.tr("{0} catchment(s) derived with warnings: {1}").format(
+                    len(warnings), "; ".join(warnings)
                 ),
                 level=Qgis.Warning,
             )
@@ -2377,7 +2390,15 @@ class QDrainageDock(QDockWidget):
         direction_array: np.ndarray,
         cellsize_x: float,
         cellsize_y: float,
-    ) -> None:
+    ) -> Optional[str]:
+        """Derive and store one catchment's parameters.
+
+        Returns a human-readable warning when the parameters were stored but
+        something about them needs saying -- a degenerate flow path, or an
+        outlet the mask does not drain to -- and ``None`` otherwise. These
+        are deliberately not exceptions: the catchment *was* updated, and
+        raising would discard the parameters that are perfectly good.
+        """
         geom = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in ring]])
         if geom.isEmpty() or geom.area() <= 0.0:
             raise InvalidParameterError(
@@ -2431,12 +2452,35 @@ class QDrainageDock(QDockWidget):
         )
 
         outlet_point = catchment.outlet
-        if outlet_point is None or outlet_row is None:
+        # Store the outlet the derivation actually traced from. Keeping the
+        # original after a fallback would leave the map showing an outlet no
+        # parameter was measured from, and every recompute would silently
+        # take the same detour.
+        if outlet_point is None or outlet_row is None or bundle.outlet_fallback_used:
             outlet_world = self._grid_ring_to_model_crs(
                 self._filled_dem_layer,
                 [(bundle.outlet_col + 0.5, bundle.outlet_row + 0.5)],
             )[0]
             outlet_point = Point2D(outlet_world[0], outlet_world[1])
+
+        warning: Optional[str] = None
+        if bundle.degenerate_path:
+            warning = self.tr(
+                "{0}: only one DEM cell drains within it, so there is no "
+                "flow path to measure -- longest flow path, 10-85 slope and "
+                "Tc were left empty (area, perimeter, centroid, mean "
+                "elevation and mean slope were stored). Check the catchment "
+                "is larger than a DEM cell and its pour point sits on a "
+                "channel."
+            ).format(catchment.name)
+        elif bundle.outlet_fallback_used:
+            warning = self.tr(
+                "{0}: nothing inside it drained to its stored outlet, so the "
+                "flow path was traced from the catchment's lowest cell and "
+                "the outlet moved there. This usually means the pour point "
+                "was snapped against a flow-direction raster built from a "
+                "different DEM or fill setting than the one used here."
+            ).format(catchment.name)
 
         selected_method = self._tc_method_combo.currentData()
         tc_result = None
@@ -2487,6 +2531,7 @@ class QDrainageDock(QDockWidget):
             tc_method=tc_method,
             tc_by_method=tc_by_method,
         )
+        return warning
 
     def _refresh_parameters_status(self) -> None:
         if self._model is None:

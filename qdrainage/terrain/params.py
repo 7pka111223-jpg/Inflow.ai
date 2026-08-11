@@ -650,12 +650,25 @@ class CatchmentTerrainParams:
 
     mean_elevation_m: float
     mean_slope: float
-    longest_flow_path_m: float
-    path_slope_1085: float
+    longest_flow_path_m: Optional[float]
+    path_slope_1085: Optional[float]
     outlet_row: int
     outlet_col: int
     source_row: int
     source_col: int
+    outlet_fallback_used: bool = False
+    """True when the supplied outlet drained nothing inside the mask and the
+    mask's own lowest cell was used instead -- see
+    :func:`derive_catchment_parameters`."""
+
+    degenerate_path: bool = False
+    """True when no flow path of positive length exists inside the mask, so
+    :attr:`longest_flow_path_m` and :attr:`path_slope_1085` are ``None``.
+
+    A single contributing cell is a real (if useless) catchment, not a
+    malformed one: the other four parameters are still valid and are
+    returned, rather than the whole derivation failing over a length no
+    formula was going to consume anyway."""
 
 
 def derive_catchment_parameters(
@@ -683,14 +696,21 @@ def derive_catchment_parameters(
             ``cellsize_x``.
 
     Returns:
-        A :class:`CatchmentTerrainParams`.
+        A :class:`CatchmentTerrainParams`. If no flow path of positive
+        length exists inside ``mask``, ``longest_flow_path_m`` and
+        ``path_slope_1085`` are ``None`` and
+        :attr:`~CatchmentTerrainParams.degenerate_path` is ``True`` -- the
+        remaining parameters are still returned. A supplied outlet that
+        nothing in the mask drains to is retried from the mask's own lowest
+        cell first, flagged by
+        :attr:`~CatchmentTerrainParams.outlet_fallback_used`.
 
     Raises:
         InvalidGridError: See :func:`mean_elevation`, :func:`mean_slope_d8`,
             :func:`longest_flow_path`.
-        InvalidParameterError: See the same functions, plus
-            :func:`path_slope_10_85` if the derived longest flow path is
-            degenerate (zero length).
+        InvalidParameterError: See the same functions -- e.g. an outlet
+            outside the grid or outside ``mask``, or a non-positive cell
+            size.
     """
     grid = as_float32_grid(elevation, "elevation")
 
@@ -705,6 +725,44 @@ def derive_catchment_parameters(
     path = longest_flow_path(
         direction, mask, resolved_row, resolved_col, cellsize_x, cellsize_y
     )
+
+    # A zero-length path means nothing inside the mask drains to the outlet
+    # we traced from. When the outlet was supplied rather than derived, the
+    # usual cause is that it disagrees with this D8 network -- a pour point
+    # snapped against a flow-direction raster built with different settings,
+    # or a polygon edited after the outlet was stored. The mask itself still
+    # knows where it drains, so re-trace from its own lowest cell before
+    # giving up on the flow path.
+    outlet_fallback_used = False
+    if path.length_m <= 0.0 and outlet_row is not None and outlet_col is not None:
+        default_row, default_col = default_outlet_cell(grid, mask)
+        if (default_row, default_col) != (resolved_row, resolved_col):
+            retraced = longest_flow_path(
+                direction, mask, default_row, default_col, cellsize_x, cellsize_y
+            )
+            if retraced.length_m > 0.0:
+                path = retraced
+                outlet_fallback_used = True
+
+    # Still zero: the mask really does hold one contributing cell (or none
+    # that drain to each other). Report that as a parameter that could not
+    # be defined, not as a failure of the whole derivation -- mean elevation
+    # and mean slope above are perfectly valid and the caller has already
+    # paid for them.
+    if path.length_m <= 0.0:
+        return CatchmentTerrainParams(
+            mean_elevation_m=mean_elev,
+            mean_slope=slope,
+            longest_flow_path_m=None,
+            path_slope_1085=None,
+            outlet_row=path.outlet_row,
+            outlet_col=path.outlet_col,
+            source_row=path.source_row,
+            source_col=path.source_col,
+            outlet_fallback_used=outlet_fallback_used,
+            degenerate_path=True,
+        )
+
     slope_1085 = path_slope_10_85(grid, path)
 
     return CatchmentTerrainParams(
@@ -716,4 +774,5 @@ def derive_catchment_parameters(
         outlet_col=path.outlet_col,
         source_row=path.source_row,
         source_col=path.source_col,
+        outlet_fallback_used=outlet_fallback_used,
     )

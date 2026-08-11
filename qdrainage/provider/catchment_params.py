@@ -501,13 +501,41 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
             cellsize_y=dem.cellsize_y,
         )
 
-        if outlet_point is None or outlet_row is None:
+        # Store the outlet the derivation actually traced from. When the
+        # fallback kicked in, keeping the original point would leave the map
+        # showing an outlet no parameter was measured from, and every
+        # recompute would silently take the same detour.
+        if outlet_point is None or outlet_row is None or bundle.outlet_fallback_used:
             outlet_point = _pixel_center_to_point(
                 bundle.outlet_row, bundle.outlet_col, dem.geotransform
             )
             if transform_to_model is not None:
                 outlet_point = transform_to_model.transform(outlet_point)
             outlet_point = Point2D(outlet_point.x(), outlet_point.y())
+
+        if bundle.outlet_fallback_used:
+            feedback.pushWarning(
+                self.tr(
+                    "Catchment '{0}': nothing inside the catchment drained "
+                    "to its stored outlet, so the flow path was traced from "
+                    "the catchment's lowest cell instead and the outlet was "
+                    "moved there. This usually means the pour point was "
+                    "snapped against a flow-direction raster built from a "
+                    "different DEM or fill setting than the one used here."
+                ).format(catchment_id)
+            )
+        if bundle.degenerate_path:
+            feedback.pushWarning(
+                self.tr(
+                    "Catchment '{0}': only one cell of the DEM drains within "
+                    "it, so there is no flow path to measure -- longest flow "
+                    "path, 10-85 slope and time of concentration were left "
+                    "empty. Area, perimeter, centroid, mean elevation and "
+                    "mean slope were still written. Check that the catchment "
+                    "is larger than a DEM cell and that its pour point sits "
+                    "on a channel."
+                ).format(catchment_id)
+            )
 
         tc_result = None
         try:
@@ -528,7 +556,12 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
             # it means neither Kirpich nor SCS lag had what it needed --
             # retrying Kirpich would fail again and the "falling back to
             # Kirpich" message below would be a lie.
-            if selected_method is TcMethod.AUTO_BY_AREA:
+            if bundle.degenerate_path:
+                # Already explained in full above: both Tc inputs are
+                # undefined for that one reason. A second, vaguer "missing
+                # inputs" error would only double the noise.
+                pass
+            elif selected_method is TcMethod.AUTO_BY_AREA:
                 feedback.reportError(
                     self.tr(
                         "Catchment '{0}': time of concentration could not be "

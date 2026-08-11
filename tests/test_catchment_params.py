@@ -726,3 +726,101 @@ def test_auto_by_area_selection_matches_the_dock_threshold():
         assert (
             resolve_tc_method_by_area(area_km2 * 1_000_000.0) is expected
         ), area_km2
+
+
+# ---------------------------------------------------------------------------
+# Degenerate flow paths and outlets the mask does not drain to.
+#
+# Both of these reached users as a hard failure -- "path_slope_10_85:
+# path.length_m must be positive to define a 10-85 slope, got 0.0 (source
+# and outlet coincide)" -- which aborted the whole catchment and threw away
+# the mean elevation and mean slope that had already been computed
+# correctly. Neither situation is a malformed input: one is a real (if
+# useless) single-cell catchment, the other is an outlet that disagrees with
+# the D8 network it is being traced against.
+# ---------------------------------------------------------------------------
+
+
+def test_single_cell_catchment_returns_null_path_instead_of_raising():
+    """A catchment holding one contributing cell has no flow path to
+    measure, but its mean elevation and mean slope are perfectly valid and
+    must survive."""
+    # One masked cell that drains SOUTH, out of the catchment -- the shape a
+    # pour point on a hillside cell produces. Its D8 direction resolves (so
+    # mean slope is defined) but no masked cell drains *into* it, so there
+    # is no path.
+    elevation = np.array([[7.0], [6.0]], dtype=np.float32)
+    direction = np.array([[SOUTH], [NO_FLOW]], dtype=np.uint8)
+    mask = np.array([[True], [False]], dtype=bool)
+
+    bundle = derive_catchment_parameters(
+        elevation, direction, mask, outlet_row=0, outlet_col=0,
+        cellsize_x=10.0, cellsize_y=10.0,
+    )
+
+    assert bundle.degenerate_path is True
+    assert bundle.longest_flow_path_m is None
+    assert bundle.path_slope_1085 is None
+    assert bundle.mean_elevation_m == pytest.approx(7.0)
+    assert bundle.outlet_row == 0 and bundle.outlet_col == 0
+
+
+def test_outlet_nothing_drains_to_is_retried_from_the_masks_lowest_cell():
+    """The reported failure: an outlet inside the polygon that no masked
+    cell drains into, so the traced path has zero length even though the
+    catchment is 11 cells long. The mask's own lowest cell is the real
+    outlet, and re-tracing from it recovers the full path."""
+    elevation, direction, mask = _straight_column()
+    # Row 0 is the column's highest cell and its headwater: everything
+    # drains away from it, so tracing from it yields a zero-length path.
+    bundle = derive_catchment_parameters(
+        elevation, direction, mask, outlet_row=0, outlet_col=0,
+        cellsize_x=10.0, cellsize_y=10.0,
+    )
+
+    assert bundle.outlet_fallback_used is True
+    assert bundle.degenerate_path is False
+    assert bundle.longest_flow_path_m == pytest.approx(100.0)
+    assert bundle.path_slope_1085 == pytest.approx(0.1)
+    # The outlet reported back is the one actually traced from -- callers
+    # store it, so that the map stops showing an outlet nothing was
+    # measured from.
+    assert (bundle.outlet_row, bundle.outlet_col) == (10, 0)
+
+
+def test_a_good_outlet_is_never_second_guessed():
+    """The fallback must not fire when the supplied outlet works, or a
+    deliberate sub-catchment outlet would be silently relocated to the
+    lowest cell."""
+    elevation, direction, mask = _straight_column()
+    bundle = derive_catchment_parameters(
+        elevation, direction, mask, outlet_row=5, outlet_col=0,
+        cellsize_x=10.0, cellsize_y=10.0,
+    )
+
+    assert bundle.outlet_fallback_used is False
+    assert (bundle.outlet_row, bundle.outlet_col) == (5, 0)
+    assert bundle.longest_flow_path_m == pytest.approx(50.0)
+
+
+def test_derived_outlet_is_not_flagged_as_a_fallback():
+    """Passing no outlet at all already means "use the lowest cell"; that
+    is the documented default, not a substitution worth warning about."""
+    elevation, direction, mask = _straight_column()
+    bundle = derive_catchment_parameters(
+        elevation, direction, mask, cellsize_x=10.0, cellsize_y=10.0,
+    )
+
+    assert bundle.outlet_fallback_used is False
+    assert bundle.longest_flow_path_m == pytest.approx(100.0)
+
+
+def test_path_slope_10_85_still_rejects_a_zero_length_path_directly():
+    """derive_catchment_parameters now absorbs the degenerate case, but the
+    formula itself must keep refusing it -- a 10-85 slope over zero length
+    is undefined, and callers that ask for one directly deserve the error."""
+    elevation, direction, mask = _straight_column()
+    path = longest_flow_path(direction, mask, 0, 0, cellsize_x=10.0, cellsize_y=10.0)
+    assert path.length_m == 0.0
+    with pytest.raises(InvalidParameterError):
+        path_slope_10_85(elevation, path)

@@ -63,7 +63,12 @@ from qgis.PyQt.QtCore import QCoreApplication
 
 from qdrainage.hydrology.catchment import Point2D
 from qdrainage.hydrology.errors import InsufficientDataError
-from qdrainage.hydrology.tc import DEFAULT_MIN_TC_MINUTES, TcMethod, time_of_concentration
+from qdrainage.hydrology.tc import (
+    AUTO_TC_AREA_THRESHOLD_KM2,
+    DEFAULT_MIN_TC_MINUTES,
+    TcMethod,
+    time_of_concentration,
+)
 from qdrainage.model.gpkg import ModelError, ModelGeoPackage, SchemaVersionError
 from qdrainage.terrain import (
     DEFAULT_EPSILON,
@@ -89,7 +94,22 @@ GROUP_NAME = "Hydrology"
 #: to derive from a bare DEM, so it is not offered here -- see task 4.5/5.1
 #: for where a user supplies one). Every method is still computed and
 #: stored in ``tc_by_method``; this only controls which one is selected.
-_SELECTABLE_TC_METHODS = (TcMethod.KIRPICH, TcMethod.SCS_LAG)
+#:
+#: AUTO_BY_AREA is offered here as well as in the dock so a scripted run
+#: and a click-through run can make the same choice; it resolves to a
+#: concrete formula per catchment before any equation is evaluated, so the
+#: stored ``tc_method`` never reads "auto".
+_SELECTABLE_TC_METHODS = (TcMethod.KIRPICH, TcMethod.SCS_LAG, TcMethod.AUTO_BY_AREA)
+
+#: UI labels for :data:`_SELECTABLE_TC_METHODS`, in the same order. The bare
+#: enum values ("scs_lag", "auto_by_area") are storage identifiers, not
+#: prose -- and "auto_by_area" in particular would tell a user nothing about
+#: which formula it picks or where it switches.
+_TC_METHOD_LABELS = (
+    "Kirpich",
+    "SCS lag",
+    "Auto by area (Kirpich below the threshold, SCS lag at or above it)",
+)
 
 
 class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
@@ -102,6 +122,7 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
     VERTICAL_UNIT = "VERTICAL_UNIT"
     EPSILON = "EPSILON"
     TC_METHOD = "TC_METHOD"
+    AUTO_TC_THRESHOLD_KM2 = "AUTO_TC_THRESHOLD_KM2"
     MIN_TC_MINUTES = "MIN_TC_MINUTES"
     OUTPUT_COUNT = "OUTPUT_COUNT"
 
@@ -136,6 +157,15 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
             "outlet point if one was set (e.g. by pour-point delineation); "
             "otherwise the lowest-elevation cell within the catchment is "
             "used.\n\n"
+            "The Tc method chosen here is the one stored as each "
+            "catchment's selected value; every other method is still "
+            "computed and kept alongside it. 'Auto by area' does not store "
+            "the word 'auto' -- it picks per catchment (Kirpich below the "
+            "threshold, SCS lag at or above it) and stores the formula that "
+            "actually ran, so the result is always traceable to an "
+            "equation. If the picked formula lacks an input the other does "
+            "not need -- SCS lag needs a curve number -- the other is used "
+            "and a warning naming the catchment is logged.\n\n"
             "Only planimetric (2-D) area is computed, never a "
             "terrain-following surface area. CN and the runoff coefficient "
             "are left untouched -- assigning them is a separate step.\n\n"
@@ -190,8 +220,20 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
             QgsProcessingParameterEnum(
                 self.TC_METHOD,
                 self.tr("Time-of-concentration method to select"),
-                options=[self.tr(method.value) for method in _SELECTABLE_TC_METHODS],
+                options=[self.tr(label) for label in _TC_METHOD_LABELS],
                 defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.AUTO_TC_THRESHOLD_KM2,
+                self.tr(
+                    "Auto-by-area threshold (km2; only used when the method "
+                    "above is 'Auto by area')"
+                ),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=AUTO_TC_AREA_THRESHOLD_KM2,
+                minValue=0.0,
             )
         )
         self.addParameter(
@@ -225,6 +267,19 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
         selected_method = _SELECTABLE_TC_METHODS[
             self.parameterAsEnum(parameters, self.TC_METHOD, context)
         ]
+        auto_threshold_km2 = self.parameterAsDouble(
+            parameters, self.AUTO_TC_THRESHOLD_KM2, context
+        )
+        # A zero threshold would send every catchment to SCS lag while
+        # still reading as "auto by area", so reject it here rather than
+        # letting resolve_tc_method_by_area raise mid-run on catchment 300.
+        if selected_method is TcMethod.AUTO_BY_AREA and auto_threshold_km2 <= 0.0:
+            raise QgsProcessingException(
+                self.tr(
+                    "The auto-by-area threshold must be greater than zero "
+                    "(got {0})."
+                ).format(auto_threshold_km2)
+            )
         min_tc_minutes = self.parameterAsDouble(parameters, self.MIN_TC_MINUTES, context)
 
         # require_projected_crs is also enforced inside raster_io.load_dem,
@@ -274,6 +329,7 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
                 dem,
                 dem_layer,
                 selected_method,
+                auto_threshold_km2,
                 min_tc_minutes,
                 feedback,
             )
@@ -297,6 +353,7 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
         dem: raster_io.LoadedDem,
         dem_layer,
         selected_method: TcMethod,
+        auto_threshold_km2: float,
         min_tc_minutes: float,
         feedback: QgsProcessingFeedback,
     ) -> int:
@@ -330,6 +387,7 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
                     transform_to_dem,
                     transform_to_model,
                     selected_method,
+                    auto_threshold_km2,
                     min_tc_minutes,
                     feedback,
                 )
@@ -361,6 +419,7 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
         transform_to_dem: Optional[QgsCoordinateTransform],
         transform_to_model: Optional[QgsCoordinateTransform],
         selected_method: TcMethod,
+        auto_threshold_km2: float,
         min_tc_minutes: float,
         feedback: QgsProcessingFeedback,
     ) -> None:
@@ -458,12 +517,26 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
                 path_slope=bundle.path_slope_1085,
                 cn=catchment.cn,
                 min_tc_minutes=min_tc_minutes,
-                # Only AUTO_BY_AREA reads this; passing it unconditionally
-                # keeps the call identical for every method.
+                # Only AUTO_BY_AREA reads these two; passing them
+                # unconditionally keeps the call identical for every method.
                 area_m2=area_m2,
+                auto_threshold_km2=auto_threshold_km2,
             )
-        except InsufficientDataError:
-            if selected_method != TcMethod.KIRPICH:
+        except InsufficientDataError as exc:
+            # AUTO_BY_AREA already tries the other formula internally before
+            # giving up (see time_of_concentration), so reaching here under
+            # it means neither Kirpich nor SCS lag had what it needed --
+            # retrying Kirpich would fail again and the "falling back to
+            # Kirpich" message below would be a lie.
+            if selected_method is TcMethod.AUTO_BY_AREA:
+                feedback.reportError(
+                    self.tr(
+                        "Catchment '{0}': time of concentration could not be "
+                        "computed by either automatic method: {1}"
+                    ).format(catchment_id, exc),
+                    fatalError=False,
+                )
+            elif selected_method != TcMethod.KIRPICH:
                 feedback.pushWarning(
                     self.tr(
                         "Catchment '{0}': {1} could not be computed (missing "
@@ -478,12 +551,12 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
                         path_slope=bundle.path_slope_1085,
                         min_tc_minutes=min_tc_minutes,
                     )
-                except InsufficientDataError as exc:
+                except InsufficientDataError as fallback_exc:
                     feedback.reportError(
                         self.tr(
                             "Catchment '{0}': time of concentration could "
                             "not be computed: {1}"
-                        ).format(catchment_id, exc),
+                        ).format(catchment_id, fallback_exc),
                         fatalError=False,
                     )
             else:
@@ -495,6 +568,18 @@ class DeriveCatchmentParametersAlgorithm(QgsProcessingAlgorithm):
                     ).format(catchment_id),
                     fatalError=False,
                 )
+
+        # An automatic choice that had to substitute the other formula is
+        # recorded in the result's notes rather than raised. Surfacing it
+        # here keeps the substitution out of the silent category -- the
+        # stored tc_method alone would not reveal that the area rule was
+        # overridden.
+        if tc_result is not None and tc_result.was_auto_selected:
+            for note in tc_result.notes:
+                if note.startswith("auto_by_area"):
+                    feedback.pushWarning(
+                        self.tr("Catchment '{0}': {1}").format(catchment_id, note)
+                    )
 
         tc_by_method = None
         tc_minutes = None

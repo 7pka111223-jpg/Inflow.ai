@@ -32,7 +32,9 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import math
+import pathlib
 import sqlite3
 import sys
 
@@ -41,7 +43,11 @@ import pytest
 
 from qdrainage.gui.geometry import polygon_centroid, polygon_perimeter
 from qdrainage.hydrology.catchment import Catchment, Point2D
-from qdrainage.hydrology.tc import TcMethod
+from qdrainage.hydrology.tc import (
+    AUTO_TC_AREA_THRESHOLD_KM2,
+    TcMethod,
+    resolve_tc_method_by_area,
+)
 from qdrainage.model.gpkg import (
     CURRENT_SCHEMA_VERSION,
     ModelGeoPackage,
@@ -642,3 +648,81 @@ def test_dem_change_and_recompute_round_trip(model):
         tc_method=TcMethod.KIRPICH, tc_by_method={"kirpich": 12.6},
     )
     assert model.read_catchment("C-01")[0].params_stale is False
+
+
+# ---------------------------------------------------------------------------
+# The "Derive catchment parameters" Tc method dropdown.
+#
+# qdrainage/provider/catchment_params.py imports qgis.core at module level and
+# so cannot be imported here (see this file's header). Its two module-level
+# tuples -- the selectable Tc methods and their UI labels -- are positionally
+# paired: options[i] labels _SELECTABLE_TC_METHODS[i]. Nothing at runtime
+# checks that pairing, and a mismatch would silently mislabel a method in the
+# Processing dialog (a user picking "SCS lag" and getting Kirpich), so it is
+# read out of the source here instead.
+# ---------------------------------------------------------------------------
+
+_PROVIDER_SOURCE = (
+    pathlib.Path(__file__).resolve().parent.parent
+    / "qdrainage"
+    / "provider"
+    / "catchment_params.py"
+)
+
+
+def _module_level_tuple(name: str):
+    """Return the literal elements assigned to a module-level tuple."""
+    tree = ast.parse(_PROVIDER_SOURCE.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        if name in targets:
+            assert isinstance(node.value, ast.Tuple), (
+                "{0} is expected to be a tuple literal".format(name)
+            )
+            return node.value.elts
+    raise AssertionError("{0} not found in {1}".format(name, _PROVIDER_SOURCE))
+
+
+def test_tc_method_labels_pair_one_to_one_with_selectable_methods():
+    methods = _module_level_tuple("_SELECTABLE_TC_METHODS")
+    labels = _module_level_tuple("_TC_METHOD_LABELS")
+    assert len(methods) == len(labels), (
+        "the Processing enum labels and the methods they index have drifted "
+        "apart; options[i] must label _SELECTABLE_TC_METHODS[i]"
+    )
+
+
+def test_auto_by_area_is_offered_in_processing_as_well_as_the_dock():
+    """A scripted run and a click-through run must be able to make the same
+    choice -- otherwise a model built in the dock cannot be reproduced by the
+    Processing algorithm."""
+    names = [
+        node.attr for node in _module_level_tuple("_SELECTABLE_TC_METHODS")
+        if isinstance(node, ast.Attribute)
+    ]
+    assert names == ["KIRPICH", "SCS_LAG", "AUTO_BY_AREA"]
+
+    labels = [
+        node.value for node in _module_level_tuple("_TC_METHOD_LABELS")
+        if isinstance(node, ast.Constant)
+    ]
+    auto_label = labels[names.index("AUTO_BY_AREA")]
+    # "auto_by_area" alone would say nothing about which formula runs where.
+    assert "Kirpich" in auto_label and "SCS lag" in auto_label
+
+
+def test_auto_by_area_selection_matches_the_dock_threshold():
+    """The Processing default and the shared constant are the same number, so
+    the two surfaces split catchments at the same area unless a scripted run
+    deliberately overrides it."""
+    assert AUTO_TC_AREA_THRESHOLD_KM2 == 0.8
+    for area_km2, expected in (
+        (0.79, TcMethod.KIRPICH),
+        (0.8, TcMethod.SCS_LAG),
+        (5.0, TcMethod.SCS_LAG),
+    ):
+        assert (
+            resolve_tc_method_by_area(area_km2 * 1_000_000.0) is expected
+        ), area_km2

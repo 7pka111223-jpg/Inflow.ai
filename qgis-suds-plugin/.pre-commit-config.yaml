@@ -1,0 +1,78 @@
+# Pre-commit hooks for qgis-suds-plugin
+# Install with: uv run pre-commit install
+# Run on all files: uv run pre-commit run --all-files
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: ^.*\.md$
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+      - id: detect-private-key
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks:
+      - id: ruff
+        args: ["--fix"]
+      - id: ruff-format
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v1.11.2
+    hooks:
+      - id: mypy
+        additional_dependencies: [types-requests]
+        files: ^src/.*\.py$
+
+  - repo: https://github.com/commitizen-tools/commitizen
+    rev: v3.27.0
+    hooks:
+      - id: commitizen
+        stages: [commit-msg]
+
+  - repo: https://github.com/pre-commit/mirrors-prettier
+    rev: v4.0.0-alpha.8
+    hooks:
+      - id: prettier
+        types_or: [markdown, yaml, json]
+        exclude: ^(\.github/.*\.yml|.*\.lock)$
+
+  - repo: local
+    hooks:
+      - id: core-no-qgis-imports
+        name: Enforce zero QGIS imports in core/ (architectural rule)
+        entry: python tools/check_core_no_qgis_imports.py
+        language: python
+        types: [python]
+        files: ^src/suds_plugin/core/.*\.py$
+        pass_filenames: true
+      - id: no-secrets
+        name: detect committed secrets
+        entry: python -c "
+import re, sys
+patterns = [
+    r'ghp_[A-Za-z0-9]{36,}',     # GitHub PAT
+    r'github_pat_[A-Za-z0-9_]{22,}',  # GitHub fine-grained PAT
+    r'AKIA[0-9A-Z]{16}',          # AWS access key
+    r'sk-[A-Za-z0-9]{32,}',       # OpenAI / Anthropic API key (rough)
+    r'xox[baprs]-[A-Za-z0-9-]{10,}', # Slack token
+]
+content = open(sys.argv[1]).read()
+for p in patterns:
+    if re.search(p, content):
+        print(f'SECRET-LIKE pattern found: {p}', file=sys.stderr)
+        sys.exit(1)
+"
+        language: python
+        types: [file]
+        args: ["--"]

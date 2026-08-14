@@ -1,0 +1,3 @@
+﻿# Placeholder for bundled SWMM binary for macos.
+# Actual binaries are downloaded at build time (see docs/developer_guide).
+

@@ -1,0 +1,78 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+pip-wheel-metadata/
+*.whl
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# --- uv ---
+uv.lock.bak
+
+# --- IDE / editor ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# --- Testing / coverage ---
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+
+# --- Pre-commit ---
+.pre-commit-cache/
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+*.ipynb
+
+# --- QGIS plugin ---
+*.qgz~
+*.qgs~
+.qgis2/
+
+# --- SWMM artifacts ---
+*.inp.bak
+*.rpt.bak
+*.out.bak
+runs/
+
+# --- OS ---
+.DS_Store
+desktop.ini
+
+# --- Secrets ---
+.env
+.env.local
+*.pem
+*.key
+
+# --- Build artifacts that shouldn't be committed ---
+*.zip.bak
+/src/suds_plugin/data/swmm_bin/**/*.so
+/src/suds_plugin/data/swmm_bin/**/*.dylib
+/src/suds_plugin/data/swmm_bin/**/*.dll
+
+# Allow placeholder binaries in swmm_bin/ for testing
+!/src/suds_plugin/data/swmm_bin/.gitkeep

@@ -1,0 +1,19 @@
+[general]
+name=SuDS Design
+description=Sustainable Urban Drainage System (SuDS) design and modeling plugin, powered by EPA SWMM. Competes with InfoDrainage in the source-control SuDS segment — DEM flow direction, catchment delineation, Rational/SCS peak flows, hydrographs, SWMM LID SuDS components, compliance + design suggestions.
+about=A QGIS plugin for SuDS design and modeling. Engineers load a DEM, delineate catchments, assign rainfall + land-cover parameters, place SuDS components, and run event-based SWMM simulations directly from the QGIS canvas. Produces defensible, regulator-ready PDF reports, GeoPackage layer exports, and CSV time series.  Locked design: see plans/PLAN-qgis-suds-plugin.md.  Hydraulics: EPA SWMM 5.2.4 (bundled).  DEM: pysheds + GDAL.  License: GPL v2 or later.  Status: Pre-alpha (M0 — Foundation).
+version=0.1.0a0
+qgisMinimumVersion=3.34.0
+qgisMaximumVersion=3.99.0
+author=Watershed Delineator Developer
+email=developer@watershed-delineator.local
+homepage=https://github.com/7pka111223-jpg/Inflow.ai/tree/OpenCode-QGIS-Pulgin
+repository=https://github.com/7pka111223-jpg/Inflow.ai.git
+tracker=https://github.com/7pka111223-jpg/Inflow.ai/issues
+icon=resources/icon.png
+experimental=True
+deprecated=False
+hasProcessingProvider=True
+category=Hydrology
+tags=suds,stormwater,drainage,swmm,hydrology,hydraulics,gis,dem,catchment,rational,scs,runoff,lid,retention,infiltration
+plugin_dependencies=

@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+env:
+  UV_VERSION: "0.4.18"
+
+jobs:
+  build:
+    name: Build platform artifacts
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --all-extras --frozen
+
+      - name: Build plugin zip
+        run: |
+          mkdir -p dist
+          cd src
+          # Zip the suds_plugin folder for QGIS Plugin Manager
+          # QGIS expects: <plugin_name>/__init__.py at zip root
+          zip -r ../dist/suds_plugin-${{ github.ref_name }}-${{ matrix.os }}.zip \
+            suds_plugin \
+            -x "*/__pycache__/*" \
+               "*/data/swmm_bin/*" \
+               "*.pyc"
+        shell: bash
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: suds-plugin-${{ matrix.os }}
+          path: dist/*.zip
+
+  release:
+    name: Create GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref, '-') }}
+          fail_on_unmatched_files: true
+
+  publish-pypi:
+    name: Publish to PyPI (optional)
+    needs: release
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
+    permissions:
+      id-token: write
+    environment:
+      name: pypi
+      url: https://pypi.org/p/qgis-suds-plugin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --all-extras --frozen
+      - run: uv run python -m build --sdist --wheel
+      - uses: pypa/gh-action-pypi-publish@release/v1
